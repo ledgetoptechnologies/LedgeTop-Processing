@@ -55,6 +55,18 @@ state later requires an explicit data migration and rollback plan.
    an explicit acceptance receipt. Only then may it remove temporary inputs
    and outputs, with a retention window for recovery.
 
+   Implemented as `ViewerService.cleanup_once`, every 15 minutes: 24 hours
+   after the stored receipt (or after the Viewer's `/task/remove`), with no
+   active transfer and the retained archive still hashing to the receipt, it
+   removes the NodeODX task (`POST /task/remove`) and empties the coordinator's
+   spool directory. The task record stays so `info` still answers. A
+   coordinator completion alone never deletes, and NodeODX keeps
+   `--disable_scheduled_cleanup`. Before claiming a job for a node, dispatch
+   reads that node's free space from node_exporter (`:9100`, root filesystem)
+   and waits while it is below 50 MiB per photo plus 20 GiB
+   (`ledgetopQueueReason: waiting_node_disk`); an unreadable exporter does not
+   block work.
+
 The first transport should reuse the Viewer's existing provider upload and
 result-download contract where it fits. Direct TrueNAS-to-node mounts and
 automatic deletion are deferred until the trust and recovery behavior is
