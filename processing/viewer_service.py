@@ -2,8 +2,8 @@
 
 Only configured engine endpoints are contacted. Mutation intent is durable
 before HTTP; uncertain mutations hold that physical node's slot instead of
-replaying a job. Completed engine tasks and downloaded archives remain until
-operator cleanup.
+replaying a job. Completed engine tasks and downloaded archives remain until the
+Viewer has accepted (or removed) the result for 24 hours; see cleanup_once.
 """
 from contextlib import contextmanager
 
@@ -12,13 +12,15 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, build_opener, ProxyHandler
 import uuid
 import zipfile
+from datetime import datetime, timezone
 
 from .config import ProcessingNode
 from .engine_output import read_output_prefix
@@ -120,9 +122,47 @@ class NativeEngine:
             raise SmokeError('engine mutation acknowledgment uncertain')
         return result
 
+    def remove(self, identifier):
+        """Delete the engine task; 'absent' when NodeODX no longer has it."""
+        raw = self.client.request('POST', self.route('/task/remove'), body=urlencode({'uuid': identifier}).encode(),
+                                  headers={'Content-Type': 'application/x-www-form-urlencoded'})
+        result = json.loads(raw)
+        if isinstance(result, dict) and result.get('success') is True:
+            return 'removed'
+        if isinstance(result, dict) and result.get('error') == identifier + ' not found':
+            return 'absent'
+        raise SmokeError('engine removal acknowledgment uncertain')
+
     def download(self, identifier):
         return build_opener(ProxyHandler({}), _NoRedirect()).open(
             self.origin + self.route('/task/' + identifier + '/download/all.zip'), timeout=60)
+
+
+PHOTO_DISK_BYTES = 50 * 1024 ** 2
+DISK_MARGIN_BYTES = 20 * 1024 ** 3
+CLEANUP_INTERVAL_SECONDS = 15 * 60
+_ROOT_AVAIL = re.compile(r'^node_filesystem_avail_bytes\{[^}]*mountpoint="/"[^}]*\}\s+(\S+)\s*$', re.M)
+
+
+def _fetch_text(url):
+    with build_opener(ProxyHandler({}), _NoRedirect()).open(url, timeout=5) as response:
+        return response.read(8 * 1024 ** 2).decode('utf-8', 'replace')
+
+
+def node_free_bytes(origin, *, fetch=_fetch_text):
+    """Free bytes on the node's root filesystem from its node_exporter, or None.
+
+    shortcut: assumes engine data lives on '/' and node_exporter on :9100 of the
+    engine host (true for main and cluster); add a per-node URL if that changes.
+    """
+    host = urlsplit(origin).hostname
+    if not host:
+        return None
+    try:
+        match = _ROOT_AVAIL.search(fetch(f'http://{host}:9100/metrics'))
+        return int(float(match[1])) if match else None
+    except (OSError, ValueError, OverflowError, http.client.HTTPException):
+        return None
 
 
 class _PinnedStream:
@@ -172,6 +212,43 @@ class ViewerService:
         self._upload_manifests = {}
         self._upload_files_per_turn = 4
         self._upload_seconds_per_turn = 1.0
+        self._cleanup_thread = None
+        self._disk_cache = {}
+        self._disk_blocked = set()
+
+    def disk_free(self, node):
+        now = time.monotonic()
+        cached = self._disk_cache.get(node.node_id)
+        if cached is None or now - cached[0] > 30:
+            cached = (now, node_free_bytes(node.origin))
+            self._disk_cache[node.node_id] = cached
+        return cached[1]
+
+    def cleanup_once(self, now=None):
+        """Remove engine tasks and spool copies that the Viewer accepted or
+        removed at least 24 hours ago. Any failed check leaves bytes in place."""
+        now = now or datetime.now(timezone.utc)
+        cleaned = []
+        for item in self.store.cleanup_candidates(now):
+            if self._stop.is_set():
+                break
+            try:
+                # A fenced task already passed this check; its archive may be gone.
+                if item['receipt_archive_sha256'] is not None and not item['fenced']:
+                    archive = Path(item['archive_path'])
+                    if (item['archive_sha256'] != item['receipt_archive_sha256']
+                            or self.store._hash_retained_archive(archive, archive.stat())
+                            != item['receipt_archive_sha256']):
+                        continue
+                self.store.begin_cleanup(item['uuid'], item['generation'])
+                if item['engine_uuid'] and item['node_id'] in self.engines:
+                    self.engines[item['node_id']].remove(item['engine_uuid'])
+                self.store.finish_cleanup(item['uuid'], item['generation'])
+                cleaned.append(item['uuid'])
+            except Exception:
+                # Retried on the next pass; a fence that was set stays set.
+                continue
+        return cleaned
 
     @staticmethod
     def _probe_role(node_id):
@@ -390,8 +467,8 @@ class ViewerService:
 
     def remove(self, identifier):
         with self._lock:
-            # Deliberately retain engine results and all local bytes. Viewer has
-            # no successful-ingestion ACK; remove is also its upload-reset route.
+            # Bytes stay now; cleanup_once deletes this generation's node task
+            # and spool 24 hours after a remove.
             return self.store.remove(identifier)
 
     def _hold(self, task, reason):
@@ -481,6 +558,10 @@ class ViewerService:
         health = snapshot.get('health') or {}
         queued_count = health.get('taskQueueCount')
         if type(queued_count) is not int or queued_count != 0:
+            return False
+        free = self.disk_free(node)
+        if free is not None and free < task['images_count'] * PHOTO_DISK_BYTES + DISK_MARGIN_BYTES:
+            self._disk_blocked.add(task['uuid'])
             return False
         limits = [value for value in (node.max_photos, health.get('maxImages'))
                   if type(value) is int and value > 0]
@@ -624,8 +705,12 @@ class ViewerService:
     def tick(self):
         """One bounded scheduler turn; public for deterministic synthetic tests."""
         progressed = False
+        # Exporter reads happen here, outside the lock that cancel/remove need.
+        for node in self.nodes:
+            self.disk_free(node)
         with self._lock:
             if self._stop.is_set():return False
+            self._disk_blocked.clear()
             for task in self.store.list_task_states():
                 if self._stop.is_set():return progressed
                 job = task['job']
@@ -727,8 +812,13 @@ class ViewerService:
                 if not eligible:
                     for candidate in priority_jobs:
                         candidate_task = task_by_job.get(candidate['id'])
-                        if candidate_task is not None and candidate_task['phase'] not in ('waiting_node', 'processing'):
-                            self.store.update(candidate_task['uuid'], phase='waiting_node', error='no_eligible_node')
+                        if candidate_task is None or candidate_task['phase'] == 'processing':
+                            continue
+                        reason = ('node_disk_low' if candidate_task['uuid'] in self._disk_blocked
+                                  else 'no_eligible_node')
+                        if (candidate_task['phase'], candidate_task.get('error')) not in (
+                                ('waiting_node', reason), ('waiting_node', 'options_unavailable')):
+                            self.store.update(candidate_task['uuid'], phase='waiting_node', error=reason)
                     continue
 
                 candidate, task = eligible[0]
@@ -757,6 +847,15 @@ class ViewerService:
             raise RuntimeError('dispatcher already started')
         self._thread = threading.Thread(target=self._run, name='viewer-dispatch', daemon=True)
         self._thread.start()
+        self._cleanup_thread = threading.Thread(target=self._run_cleanup, name='viewer-cleanup', daemon=True)
+        self._cleanup_thread.start()
+
+    def _run_cleanup(self):
+        while not self._stop.wait(CLEANUP_INTERVAL_SECONDS):
+            try:
+                self.cleanup_once()
+            except Exception:
+                pass
 
     def _run(self):
         while not self._stop.is_set():
@@ -773,3 +872,5 @@ class ViewerService:
         self._stop.set()
         if self._thread:
             self._thread.join(timeout=10)
+        if self._cleanup_thread:
+            self._cleanup_thread.join(timeout=10)

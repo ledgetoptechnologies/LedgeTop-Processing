@@ -20,7 +20,7 @@ import shutil
 import stat
 import threading
 import uuid as uuid_module
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 from .maintenance import Conflict
 
@@ -141,6 +141,8 @@ class TaskStore:
                            'CHECK(engine_requeued IN (0,1))')
             if 'archive_sha256' not in columns:
                 db.execute('ALTER TABLE viewer_tasks ADD COLUMN archive_sha256 TEXT')
+            if 'cleaned_at' not in columns:
+                db.execute('ALTER TABLE viewer_tasks ADD COLUMN cleaned_at TEXT')
             db.execute('''CREATE TABLE IF NOT EXISTS viewer_delivery_acceptances (
                 uuid TEXT NOT NULL, generation INTEGER NOT NULL, event_id TEXT NOT NULL UNIQUE,
                 attempt_id TEXT NOT NULL UNIQUE, receipt_sha256 TEXT NOT NULL, receipt_json TEXT NOT NULL,
@@ -197,7 +199,7 @@ class TaskStore:
         """Fence admission only; does not verify retention or authorize deletion."""
         with self._lock, self.queue._db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row = self._row(db, identifier)
+            row = self._row(db, identifier, removed=True)
             if row['generation'] != generation:
                 raise Conflict('task generation changed')
             if db.execute('SELECT 1 FROM viewer_transfer_pins WHERE uuid=? AND generation=?',
@@ -207,6 +209,66 @@ class TaskStore:
                           (identifier, generation)).fetchone():
                 raise Conflict('cleanup fence already exists')
             db.execute('INSERT INTO viewer_cleanup_fences VALUES(?,?)', (identifier, generation))
+
+    def cleanup_candidates(self, now, grace=timedelta(hours=24)):
+        """Tasks whose node and spool copies may go: Viewer-accepted, or removed
+        by the Viewer, at least ``grace`` ago, and never while a job is active.
+        A coordinator completion alone never qualifies.
+
+        shortcut: only each UUID's current generation; a generation replaced by
+        a later reinitialize keeps its node task and spool. Add
+        viewer_incarnations here once the Viewer calls remove then reuses UUIDs."""
+        cutoff = (now - grace).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        with self._lock, self.queue._db() as db:
+            rows = db.execute('''SELECT t.uuid,t.generation,t.node_id,t.engine_uuid,t.directory,
+                    t.archive_path,t.archive_sha256,a.receipt_json,j.status AS job_status,
+                    f.uuid IS NOT NULL AS fenced
+                FROM viewer_tasks t
+                LEFT JOIN viewer_cleanup_fences f ON f.uuid=t.uuid AND f.generation=t.generation
+                LEFT JOIN viewer_delivery_acceptances a ON a.uuid=t.uuid AND a.generation=t.generation
+                LEFT JOIN jobs j ON j.id=t.job_id
+                WHERE t.cleaned_at IS NULL
+                  AND (j.status IS NULL OR j.status NOT IN ('running','held','queued'))
+                  AND ((a.uuid IS NOT NULL AND t.stage='succeeded' AND a.accepted_at<=?)
+                       OR (t.removed=1 AND t.updated_at<=?))
+                ORDER BY t.rowid''', (cutoff, cutoff)).fetchall()
+        result = []
+        for row in rows:
+            value = dict(row)
+            receipt = json.loads(value.pop('receipt_json')) if row['receipt_json'] else None
+            value['receipt_archive_sha256'] = receipt['archiveSha256'] if receipt else None
+            result.append(value)
+        return result
+
+    def begin_cleanup(self, identifier, generation):
+        """Fence new transfers; resumes a fence left by an interrupted cleanup."""
+        with self._lock, self.queue._db() as db:
+            row = self._row(db, identifier, removed=True)
+            resumable = (row['generation'] == generation and row['cleaned_at'] is None
+                         and db.execute('SELECT 1 FROM viewer_cleanup_fences WHERE uuid=? AND generation=?',
+                                        (identifier, generation)).fetchone())
+        if not resumable:
+            self._begin_cleanup_fence(identifier, generation)
+
+    def finish_cleanup(self, identifier, generation):
+        """Delete the spool copy (inputs and archive); keep the task record."""
+        with self._lock:
+            with self.queue._db() as db:
+                row = self._row(db, identifier, removed=True)
+                if row['generation'] != generation or not db.execute(
+                        'SELECT 1 FROM viewer_cleanup_fences WHERE uuid=? AND generation=?',
+                        (identifier, generation)).fetchone():
+                    raise Conflict('cleanup fence missing')
+                directory = self._directory(row)
+            for entry in directory.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            sync_directory(directory)
+            with self.queue._db() as db:
+                db.execute('UPDATE viewer_tasks SET cleaned_at=CURRENT_TIMESTAMP WHERE uuid=? AND generation=?',
+                           (identifier, generation))
 
     def ensure_capacity(self, additional_bytes, *, copies=1):
         if (type(additional_bytes) is not int or additional_bytes < 0
@@ -829,8 +891,9 @@ class TaskStore:
         if job and state == 'queued':
             result['ledgetopQueueState'] = 'waiting_for_dispatch'
             if task['phase'] == 'waiting_node':
-                result['ledgetopQueueReason'] = ('waiting_node_options'
-                    if task['error'] == 'options_unavailable' else 'waiting_node_capacity')
+                result['ledgetopQueueReason'] = {
+                    'options_unavailable': 'waiting_node_options',
+                    'node_disk_low': 'waiting_node_disk'}.get(task['error'], 'waiting_node_capacity')
         if job and job.get('nodeId'):
             result['ledgetopNodeId'] = job['nodeId']
         if job and state == 'held':
