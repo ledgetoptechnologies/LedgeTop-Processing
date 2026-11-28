@@ -167,6 +167,35 @@ class UpkeepTests(Fixture):
         self.assertEqual(self.task(identifier)['job']['status'], 'running')
 
 
+    def test_interrupted_spool_deletion_resumes_without_the_deleted_archive(self):
+        identifier = self.completed()
+        self.accept(identifier)
+        task = self.task(identifier)
+        original = self.service.store.finish_cleanup
+
+        def crash_after_archive(uuid, generation):
+            Path(task['archive_path']).unlink()
+            raise OSError('synthetic crash mid-deletion')
+        self.service.store.finish_cleanup = crash_after_archive
+        self.assertEqual(self.service.cleanup_once(now=self.later(25)), [])
+        self.service.store.finish_cleanup = original
+        self.assertEqual(self.service.cleanup_once(now=self.later(25)), [identifier])
+        self.assert_cleaned(task)
+
+    def test_disk_wait_reason_clears_once_disk_frees(self):
+        self.free = {'cluster': 1, 'main': 1}
+        waiting = self.submit()
+        self.service.tick()
+        self.assertEqual(self.service.info(waiting)['ledgetopQueueReason'], 'waiting_node_disk')
+        self.free = {}
+        self.unavailable = {'cluster', 'main'}
+        self.service.tick()
+        self.unavailable = set()
+        self.busy = {'cluster': 1, 'main': 1}
+        self.service.tick()
+        self.assertEqual(self.service.info(waiting)['ledgetopQueueReason'], 'waiting_node_capacity')
+
+
 class NodeFreeBytesTests(unittest.TestCase):
     def test_reads_root_filesystem_from_node_exporter_text(self):
         text = ('# HELP x\nnode_filesystem_avail_bytes{device="/dev/a",fstype="ext4",mountpoint="/boot"} 5\n'
@@ -178,6 +207,8 @@ class NodeFreeBytesTests(unittest.TestCase):
             raise OSError('down')
         self.assertIsNone(node_free_bytes('http://192.0.2.1:3004', fetch=fail))
         self.assertIsNone(node_free_bytes('http://192.0.2.1:3004', fetch=lambda url: 'nothing'))
+        inf = 'node_filesystem_avail_bytes{mountpoint="/"} +Inf\n'
+        self.assertIsNone(node_free_bytes('http://192.0.2.1:3004', fetch=lambda url: inf))
 
 
 if __name__ == '__main__':

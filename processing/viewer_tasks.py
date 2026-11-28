@@ -213,12 +213,18 @@ class TaskStore:
     def cleanup_candidates(self, now, grace=timedelta(hours=24)):
         """Tasks whose node and spool copies may go: Viewer-accepted, or removed
         by the Viewer, at least ``grace`` ago, and never while a job is active.
-        A coordinator completion alone never qualifies."""
+        A coordinator completion alone never qualifies.
+
+        shortcut: only each UUID's current generation; a generation replaced by
+        a later reinitialize keeps its node task and spool. Add
+        viewer_incarnations here once the Viewer calls remove then reuses UUIDs."""
         cutoff = (now - grace).astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
         with self._lock, self.queue._db() as db:
             rows = db.execute('''SELECT t.uuid,t.generation,t.node_id,t.engine_uuid,t.directory,
-                    t.archive_path,t.archive_sha256,a.receipt_json,j.status AS job_status
+                    t.archive_path,t.archive_sha256,a.receipt_json,j.status AS job_status,
+                    f.uuid IS NOT NULL AS fenced
                 FROM viewer_tasks t
+                LEFT JOIN viewer_cleanup_fences f ON f.uuid=t.uuid AND f.generation=t.generation
                 LEFT JOIN viewer_delivery_acceptances a ON a.uuid=t.uuid AND a.generation=t.generation
                 LEFT JOIN jobs j ON j.id=t.job_id
                 WHERE t.cleaned_at IS NULL

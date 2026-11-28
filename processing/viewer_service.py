@@ -161,7 +161,7 @@ def node_free_bytes(origin, *, fetch=_fetch_text):
     try:
         match = _ROOT_AVAIL.search(fetch(f'http://{host}:9100/metrics'))
         return int(float(match[1])) if match else None
-    except (OSError, ValueError, http.client.HTTPException):
+    except (OSError, ValueError, OverflowError, http.client.HTTPException):
         return None
 
 
@@ -233,7 +233,8 @@ class ViewerService:
             if self._stop.is_set():
                 break
             try:
-                if item['receipt_archive_sha256'] is not None:
+                # A fenced task already passed this check; its archive may be gone.
+                if item['receipt_archive_sha256'] is not None and not item['fenced']:
                     archive = Path(item['archive_path'])
                     if (item['archive_sha256'] != item['receipt_archive_sha256']
                             or self.store._hash_retained_archive(archive, archive.stat())
@@ -466,8 +467,8 @@ class ViewerService:
 
     def remove(self, identifier):
         with self._lock:
-            # Deliberately retain engine results and all local bytes. Viewer has
-            # no successful-ingestion ACK; remove is also its upload-reset route.
+            # Bytes stay now; cleanup_once deletes this generation's node task
+            # and spool 24 hours after a remove.
             return self.store.remove(identifier)
 
     def _hold(self, task, reason):
@@ -704,8 +705,12 @@ class ViewerService:
     def tick(self):
         """One bounded scheduler turn; public for deterministic synthetic tests."""
         progressed = False
+        # Exporter reads happen here, outside the lock that cancel/remove need.
+        for node in self.nodes:
+            self.disk_free(node)
         with self._lock:
             if self._stop.is_set():return False
+            self._disk_blocked.clear()
             for task in self.store.list_task_states():
                 if self._stop.is_set():return progressed
                 job = task['job']
