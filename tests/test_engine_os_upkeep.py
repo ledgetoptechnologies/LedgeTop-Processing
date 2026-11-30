@@ -181,6 +181,8 @@ class EngineBuildTests(unittest.TestCase):
     def test_binding_rejects_unknown_patch_and_moving_reference(self):
         for value in ({'upstream': 'webodm/nodeodx', 'patch': 'nodeodx-main.patch'},
                       {'upstream': 'webodm/nodeodx:gpu', 'patch': '../x.patch'},
+                      # NodeODM reports engine "odm"; the managed runner only drives NodeODX.
+                      {'upstream': 'opendronemap/nodeodm:3.6.2', 'patch': 'nodeodm-small.patch'},
                       {'upstream': 'webodm/nodeodx:gpu', 'patch': 'nodeodx-main.patch', 'adoptedUpstream': 'latest'}):
             with self.assertRaises(engine_update.EngineError):
                 engine_update.binding({'engineUpdate': value})

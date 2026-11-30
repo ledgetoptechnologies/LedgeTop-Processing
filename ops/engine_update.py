@@ -24,7 +24,10 @@ import subprocess
 import tempfile
 
 PATCHES = Path(__file__).resolve().parents[1] / 'engines' / 'node_scheduled_retention'
-PATCH_NAMES = ('nodeodx-main.patch', 'nodeodm-small.patch')
+# shortcut: only NodeODX; the managed odx runner and ingress require /info engine "odx",
+# and NodeODM reports "odm". Add nodeodm-small.patch with an odm-aware runner when the
+# cluster engine gets a node_maintenance root.
+PATCH_NAMES = ('nodeodx-main.patch',)
 PATCHED_FILES = ('config.js', 'libs/TaskManager.js')
 ENGINE_ROOT = '/var/www'
 UPSTREAM_LABEL = 'com.ledgetop.engine.upstream'
