@@ -40,7 +40,7 @@ from ops import engine_update
 from ops.upkeep_alert import set_alert
 from processing import release_packages, service_adapters
 from processing.container_update import save, UpdateError
-from processing.odx_smoke_worker import HTTPRefused, SmokeError
+from processing.odx_smoke_worker import HTTPRefused, SmokeError, read_manifest, real_directory
 
 HOLD_FILE = 'auto-deploy.hold'
 STATE_DIR = 'auto-deploy'
@@ -402,9 +402,16 @@ def engine_candidate(root, settings, engine, state, state_path, api, now):
     current = engine_update.built_from(inspect(pin), engine)
     if current is None:
         raise DeployError('engine pin has no upstream label; set engineUpdate.adoptedUpstream after review')
+    job = settings.get('testJob')
+    if job is not None:
+        # A broken test set must stop here, before a plan fences the node.
+        try:
+            read_manifest(job['manifest'], real_directory(job['photos']))
+        except (SmokeError, KeyError, TypeError):
+            raise DeployError('testJob photos/manifest are not a valid test set') from None
     try:
         found = engine_update.candidate(engine, current, docker)
-    except engine_update.EngineError as error:
+    except (engine_update.EngineError, DeployError) as error:
         state['engineCheckedAt'] = utc(now)
         save(state_path, state)
         raise DeployError(str(error)) from None

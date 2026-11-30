@@ -1,7 +1,7 @@
 """Quiet-window OS upkeep for one processing node: kernel/NVIDIA updates and reboot.
 
 Daily unattended-upgrades keeps installing security patches, except the kernel
-and NVIDIA packages that `deploy/os-upkeep/52ledgetop-upkeep` holds back (a
+and NVIDIA packages that `ops/host/52ledgetop-upkeep` holds back (a
 driver swapped under a running GPU container breaks it). This step, run as root
 by `ledgetop-os-upkeep.timer`, installs exactly those held packages and reboots,
 and only:
@@ -17,8 +17,9 @@ After the reboot the next pass checks `nvidia-smi` sees the expected GPUs and
 the engine completes the tiny test job, then finishes the plan: `succeeded`
 returns the node to rotation; `failed` leaves it out of rotation for a person
 (`resume` after inspection) and raises the `gpu`/`os_reboot` upkeep alert.
-It never runs do-release-upgrade; `deploy/os-upkeep/release-upgrades` sets
-`Prompt=never`.
+At most one reboot per window. It never runs do-release-upgrade, and
+`ops/host/release-upgrades` (installed as /etc/update-manager/release-upgrades)
+sets `Prompt=never`.
 
 Config `os-upkeep.json` (root-owned, 0600):
   {"nodeId": "main", "coordinator": "http://127.0.0.1:18080",
@@ -77,7 +78,9 @@ class Host:
         return Path('/var/run/reboot-required').exists()
 
     def upgrade(self, names):
-        self.run(['apt-get', 'install', '--only-upgrade', '-y', '-o', 'Dpkg::Options::=--force-confold', *names],
+        # Waits for the daily apt/unattended-upgrades lock; never removes a package.
+        self.run(['apt-get', 'install', '--only-upgrade', '--no-remove', '-y', '-o', 'DPkg::Lock::Timeout=600',
+                  '-o', 'Dpkg::Options::=--force-confold', *names],
                  env={'DEBIAN_FRONTEND': 'noninteractive'})
 
     def boot_id(self):
@@ -99,12 +102,18 @@ class Host:
         self.run(['systemctl', 'reboot'], timeout=60)
 
 
-def in_window(window, moment):
+def window_start(window, moment):
+    """Epoch seconds when the window containing `moment` began, or None outside it."""
     local = moment.astimezone()
     start = local.replace(hour=window['hour'], minute=0, second=0, microsecond=0)
-    offset = (local.weekday() - window['weekday']) % 7
-    begin = start.timestamp() - offset * 86400
-    return begin <= local.timestamp() < begin + window['hours'] * 3600
+    begin = start.timestamp() - (local.weekday() - window['weekday']) % 7 * 86400
+    if begin > local.timestamp():
+        begin -= 7 * 86400
+    return begin if local.timestamp() < begin + window['hours'] * 3600 else None
+
+
+def in_window(window, moment):
+    return window_start(window, moment) is not None
 
 
 def busy(api, config):
@@ -115,6 +124,26 @@ def busy(api, config):
                                              and job.get('nodeId') == config['nodeId']) for job in jobs)
 
 
+def others_active(api, config):
+    """Every other node active: a coordinator-host reboot would turn another node's
+    update into `held`, and a node reboot during a coordinator self-update would
+    lose its finish. Give each host a different window as well."""
+    nodes = api.json('GET', '/v1/prototype/nodes')['nodes']
+    return all(node['state'] == 'active' for node in nodes if node['id'] != config['nodeId'])
+
+
+def engine_idle(engine):
+    """No queued or running engine task (finished tasks stay on the data volume)."""
+    info = engine.json('GET', '/info')
+    if not isinstance(info, dict) or info.get('taskQueueCount') != 0:
+        return False
+    for task in engine.json('GET', '/task/list'):
+        status = engine.json('GET', '/task/' + task['uuid'] + '/info').get('status', {}).get('code')
+        if status not in (30, 40, 50):
+            return False
+    return True
+
+
 def alert(config, check, failing):
     try:
         set_alert(config.get('alertDirectory'), check, failing)
@@ -122,7 +151,15 @@ def alert(config, check, failing):
         pass
 
 
-def upkeep_pass(config, directory, api, operator, host, engine_test, now=None):
+def stop(config, path, state, stage, reason):
+    """Record why this pass stopped for a person and raise the os_reboot alert."""
+    if state:
+        save(path, {**state, 'stage': stage})
+    alert(config, 'os_reboot', True)
+    return {'status': 'stopped', 'reason': reason}
+
+
+def upkeep_pass(config, directory, api, operator, host, engine_test, engine_ready, now=None):
     """One idempotent pass; returns a result dict and keeps `state.json`."""
     now = now or datetime.now(timezone.utc)
     path = directory / 'state.json'
@@ -130,54 +167,83 @@ def upkeep_pass(config, directory, api, operator, host, engine_test, now=None):
     route = '/v1/prototype/nodes/' + config['nodeId']
     stage = state.get('stage')
     if stage == 'rebooting':
-        return after_boot(config, path, state, api, operator, host, engine_test)
-    if stage in ('scheduled', 'reserved', 'upgrading'):
-        # Interrupted before the reboot: a person checks apt and the plan.
-        alert(config, 'os_reboot', True)
-        return {'status': 'stopped', 'reason': 'interrupted_' + stage}
-    if not in_window(config['window'], now):
+        return after_boot(config, path, state, operator, host, engine_test)
+    if stage is not None:
+        # Interrupted or refused before the node went back: a person checks apt and the plan.
+        return stop(config, path, state, stage, 'needs_inspection_' + stage)
+    began = window_start(config['window'], now)
+    if began is None:
         return {'status': 'outside_window'}
+    last = directory / 'last-reboot.json'
+    if last.exists() and json.loads(last.read_text()).get('windowStart') == began:
+        return {'status': 'done_this_window'}
     names = host.held_upgrades()
     if not names and not host.reboot_required():
         return {'status': 'up_to_date'}
     node = api.json('GET', route)['node']
     if node['state'] != 'active':
         return {'status': 'not_eligible', 'nodeState': node['state']}
-    if busy(api, config):
+    if busy(api, config) or not others_active(api, config):
         return {'status': 'waiting_idle', 'packages': names}
     # A minute in the past so a slightly slow coordinator clock still lets begin run.
     stamp = (now - timedelta(minutes=1)).astimezone(timezone.utc).replace(microsecond=0).isoformat().replace('+00:00', 'Z')
     plan = operator.json('POST', route + '/schedule', {
         'expectedRevision': node['revision'], 'targetImage': host.image(config['engineContainer']),
         'drainAt': stamp, 'notBefore': stamp, 'afterJobId': None})['node']
-    state = {'stage': 'scheduled', 'planId': plan['planId'], 'packages': names, 'startedAt': stamp}
+    state = {'stage': 'scheduled', 'planId': plan['planId'], 'packages': names, 'startedAt': stamp,
+             'windowStart': began}
     save(path, state)
+
+    def give_back():
+        operator.json('POST', route + '/cancel', {'planId': plan['planId'], 'expectedRevision': plan['revision']})
+        path.unlink()
+        return {'status': 'waiting_idle', 'packages': names}
+    # The plan already stops new claims here; the engine itself must also be idle
+    # (a task submitted to it directly is not a coordinator job).
+    if not engine_ready():
+        return give_back()
     try:
         begun = operator.json('POST', route + '/begin', {
             'planId': plan['planId'], 'expectedRevision': plan['revision'],
             **({'selfUpdate': True} if config.get('selfUpdate') else {})})
     except HTTPRefused:
-        # Work arrived between the idle check and begin: give the node back.
-        operator.json('POST', route + '/cancel', {'planId': plan['planId'], 'expectedRevision': plan['revision']})
-        path.unlink()
-        return {'status': 'waiting_idle', 'packages': names}
+        # Work arrived between the idle check and begin.
+        return give_back()
     state.update(stage='reserved', updateToken=begun['updateToken'])
     save(path, state)
     if names:
         state['stage'] = 'upgrading'
         save(path, state)
-        host.upgrade(names)
+        try:
+            host.upgrade(names)
+        except (UpkeepError, OSError, subprocess.SubprocessError):
+            # Nothing rebooted, but packages may be half-installed: keep the node out for a person.
+            return finish(config, path, state, operator, False,
+                          {'healthy': False, 'rollbackPerformed': False, 'upgrade': 'failed', 'packages': names})
     state.update(stage='rebooting', bootId=host.boot_id())
     save(path, state)
     host.reboot()
     return {'status': 'rebooting', 'packages': names}
 
 
-def after_boot(config, path, state, api, operator, host, engine_test):
+def finish(config, path, state, operator, healthy, result):
+    try:
+        operator.json('POST', '/v1/prototype/nodes/' + config['nodeId'] + '/finish',
+                      {'planId': state['planId'], 'updateToken': state['updateToken'],
+                       'status': 'succeeded' if healthy else 'failed', 'result': result})
+    except HTTPRefused:
+        # E.g. the node was held when the coordinator restarted: never retry, a person decides.
+        return stop(config, path, state, 'finish_refused', 'finish_refused')
+    alert(config, 'os_reboot', not healthy)
+    record = {key: value for key, value in state.items() if key != 'updateToken'}
+    save(path.with_name('last-reboot.json'), {**record, 'stage': 'completed', 'result': result})
+    path.unlink()
+    return {'status': 'succeeded' if healthy else 'failed', **result}
+
+
+def after_boot(config, path, state, operator, host, engine_test):
     if host.boot_id() == state['bootId']:
-        # Reboot requested but this is still the same boot.
-        alert(config, 'os_reboot', True)
-        return {'status': 'stopped', 'reason': 'reboot_did_not_happen'}
+        return stop(config, path, state, 'rebooting', 'reboot_did_not_happen')
     gpus = host.gpus()
     try:
         tested = engine_test()
@@ -186,17 +252,10 @@ def after_boot(config, path, state, api, operator, host, engine_test):
             return {'status': 'waiting_engine'}
         tested = False
     healthy = gpus == config['gpus'] and tested
-    result = {'healthy': healthy, 'gpus': gpus, 'testJob': tested, 'packages': state['packages'],
-              **({} if healthy else {'rollbackPerformed': False})}
-    operator.json('POST', '/v1/prototype/nodes/' + config['nodeId'] + '/finish',
-                  {'planId': state['planId'], 'updateToken': state['updateToken'],
-                   'status': 'succeeded' if healthy else 'failed', 'result': result})
     alert(config, 'gpu', gpus != config['gpus'])
-    alert(config, 'os_reboot', not healthy)
-    state.pop('updateToken')
-    save(path.with_name('last-reboot.json'), {**state, 'stage': 'completed', 'result': result})
-    path.unlink()
-    return {'status': 'succeeded' if healthy else 'failed', **result}
+    return finish(config, path, state, operator, healthy,
+                  {'healthy': healthy, 'gpus': gpus, 'testJob': tested, 'packages': state['packages'],
+                   **({} if healthy else {'rollbackPerformed': False})})
 
 
 def load_config(path):
@@ -205,10 +264,13 @@ def load_config(path):
         raise UpkeepError('private os-upkeep config required')
     config = json.loads(path.read_text())
     window = config.get('window')
-    if (not isinstance(window, dict) or window.get('weekday') not in range(7) or window.get('hour') not in range(24)
-            or window.get('hours') not in range(1, 13) or type(config.get('gpus')) is not int
+
+    def whole(value, low, high):
+        return type(value) is int and low <= value <= high
+    if (not isinstance(window, dict) or not whole(window.get('weekday'), 0, 6) or not whole(window.get('hour'), 0, 23)
+            or not whole(window.get('hours'), 1, 12) or not whole(config.get('gpus'), 1, 16)
             or not isinstance(config.get('nodeId'), str) or not isinstance(config.get('engineContainer'), str)):
-        raise UpkeepError('os-upkeep config needs nodeId, engineContainer, gpus and a window')
+        raise UpkeepError('os-upkeep config needs nodeId, engineContainer, gpus (1-16) and a window')
     return config
 
 
@@ -217,6 +279,7 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--state', required=True)
     args = parser.parse_args()
+    config = {}
     try:
         config = load_config(args.config)
         directory = Path(args.state)
@@ -233,11 +296,17 @@ def main():
         files, _ = read_manifest(job['manifest'], photos)
 
         def engine_test():
-            status, _ = run_engine(engine, files, photos, directory / 'test-job.json', {'stage': 'test_job'})
-            return status == 'succeeded'
-        result = upkeep_pass(config, directory, api, operator, Host(), engine_test)
+            # Two tries, so one transient upload error doesn't take the node out.
+            for _ in range(2):
+                status, _ = run_engine(engine, files, photos, directory / 'test-job.json', {'stage': 'test_job'})
+                if status == 'succeeded':
+                    return True
+            return False
+        result = upkeep_pass(config, directory, api, operator, Host(), engine_test, lambda: engine_idle(engine))
     except (UpkeepError, SmokeError, OSError, ValueError, KeyError) as error:
         result = {'status': 'stopped', 'error': type(error).__name__}
+    if result['status'] == 'stopped':
+        alert(config, 'os_reboot', True)
     print(json.dumps(result, sort_keys=True))
     return 0 if result['status'] not in ('stopped', 'failed') else 2
 

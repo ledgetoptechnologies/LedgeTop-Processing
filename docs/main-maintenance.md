@@ -335,15 +335,21 @@ image ID differs from the one the pin was built from (image label, or
 `adoptedUpstream` for the current unlabelled pin), it builds a child image:
 upstream plus `config.js` and `libs/TaskManager.js` patched by the retention
 patch, labelled with the upstream ID and patch hash. A patch that no longer
-applies refuses the candidate. The plan is created only while the coordinator
-has nothing queued and nothing running or held on this node, so a busy engine
-is never fenced; the next hourly pass tries again. The existing runner then
+applies, a failed pull or build, or an invalid `testJob` refuses the candidate
+before any plan exists (checked again the next day). The plan is created only
+while the coordinator has nothing queued and nothing running or held on this
+node, so a busy engine is never fenced; the next hourly pass tries again. For an
+opted-in engine, finished NodeODX tasks (failed, completed, canceled) count as
+idle: they stay on the data volume across the swap, while queued or running
+tasks, uploads and extra processes still block it. The existing runner then
 drains, swaps and checks health, which now includes the `testJob`: 10-50
 non-client JPEGs through `odx_smoke_worker.run_engine` (end at OpenSfM, low
-feature quality), whose task is removed afterwards. Any failure rolls back to
-the old pin (whose health also runs the test job) and leaves the node `failed`;
-that upstream image is never tried again. A failed, refused, held or stopped
-pass sets the `engine_update` alert; a success or up-to-date pass clears it.
+feature quality), whose task is removed afterwards, with one retry. Any failure
+rolls back to the old pin (whose health also runs the test job) and leaves the
+node `failed`; that upstream image is never tried again. A failed, refused, held
+or stopped pass sets the `engine_update` alert; only a later success or
+up-to-date pass clears it, so after inspecting a failure (and `resume`), delete
+`ledgetop-upkeep-engine-update.prom` in `alertDirectory`.
 
 ## OS upkeep
 
@@ -351,20 +357,26 @@ Unattended-upgrades keeps installing security patches daily. Kernel and NVIDIA
 packages are held out of it (`ops/host/52ledgetop-upkeep` in
 `/etc/apt/apt.conf.d/`, equal to `os_upkeep.HELD`), and
 `/etc/update-manager/release-upgrades` is set to `Prompt=never`; no Ubuntu
-release upgrade is ever run. `ops/os_upkeep.py` (root timer
+release upgrade is ever run (`ops/host/release-upgrades`). `ops/os_upkeep.py` (root timer
 `ops/host/ledgetop-os-upkeep.*`, config `/etc/ledgetop/os-upkeep.json`, see
 its docstring) acts only in the weekly quiet window and only when held
 upgrades or `/var/run/reboot-required` are pending and the node is idle as
-above (on the coordinator's own host: nothing unsettled on any node). It
-schedules a plan for the engine's current image, reserves it with `begin`
+above (on the coordinator's own host: nothing unsettled on any node), every other
+node is `active`, and, once the plan stops new claims, the engine itself has no
+queued or running task. Give each host its own window. At most one reboot per
+window. It schedules a plan for the engine's current image, reserves it with `begin`
 (`selfUpdate` on the coordinator host, so the reservation and global fence
 survive the coordinator restarting with the PC), installs the held packages,
 and reboots. After boot it requires the configured GPU count from `nvidia-smi`
 and a passing test job, then finishes the plan: `succeeded` returns the node to
 rotation; `failed` keeps it out until a person inspects it and uses `resume`,
 and sets the `gpu` and/or `os_reboot` alert. Work that arrives between the idle
-check and `begin` cancels the plan. A pass interrupted before its reboot stops
-with the `os_reboot` alert for a person.
+check and `begin` cancels the plan. `apt-get` waits up to 10 minutes for the
+dpkg lock and never removes packages; if it still fails, nothing reboots and the
+plan finishes `failed`. A pass interrupted before its reboot, or whose `finish`
+the coordinator refuses (for example a node it set `held` on restart), keeps
+`/var/lib/ledgetop-os-upkeep/state.json` and stops every later pass with the
+`os_reboot` alert until a person resolves the node and deletes that file.
 
 ## Upkeep alerts
 

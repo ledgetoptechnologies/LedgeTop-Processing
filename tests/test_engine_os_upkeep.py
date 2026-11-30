@@ -18,7 +18,7 @@ from ops.node_maintenance import engine_test_job
 from ops.node_ingress import GateError
 from ops.upkeep_alert import set_alert
 from processing.container_update import ComposeNode, save
-from processing.odx_smoke_worker import HTTPRefused
+from processing.odx_smoke_worker import HTTPRefused, SmokeError
 
 OLD = 'sha256:' + 'a' * 64
 NEW = 'sha256:' + 'b' * 64
@@ -132,6 +132,27 @@ class EngineAutoDeployTests(unittest.TestCase):
         self.assertEqual(alert_value(self.alerts, 'engine_update'), '1')
         self.schedule.assert_not_called()
 
+    def test_docker_failure_refuses_alerts_and_waits_a_day(self):
+        with patch.object(engine_update, 'upstream_image', side_effect=agent.DeployError('Docker command failed')):
+            with patch.object(agent, 'inspect', return_value={'Id': OLD, 'Config': {'Labels': {}}}):
+                @contextmanager
+                def acquired(directory):
+                    yield True
+                with patch.object(agent, 'agent_lock', acquired):
+                    result = agent.auto_deploy(self.root, self.settings, self.api, schedule=self.schedule,
+                                               lookup=MagicMock(), run=self.run, wait_seconds=60,
+                                               drain_seconds=60, now=NOW)
+        self.assertEqual(result['status'], 'refused')
+        self.assertEqual(alert_value(self.alerts, 'engine_update'), '1')
+        self.assertEqual(self.deploy(NOW + timedelta(hours=1))['status'], 'checked_recently')
+
+    def test_invalid_test_set_refuses_before_any_plan(self):
+        self.settings['testJob'] = {'photos': str(self.root), 'manifest': str(self.root / 'missing.json')}
+        result = self.deploy()
+        self.assertEqual(result['status'], 'refused')
+        self.assertIn('testJob', result['reason'])
+        self.schedule.assert_not_called()
+
     def test_unlabelled_pin_without_adopted_upstream_is_refused(self):
         del self.settings['engineUpdate']['adoptedUpstream']
         self.assertEqual(self.deploy()['status'], 'refused')
@@ -175,6 +196,8 @@ class EngineBuildTests(unittest.TestCase):
         build = next(args for args in commands if args[1] == 'build')
         self.assertIn(engine_update.UPSTREAM_LABEL + '=' + UP_NEW, build)
         self.assertTrue(any(value.startswith(engine_update.PATCH_LABEL + '=') for value in build))
+        # BuildKit reads FROM sha256:... as an image name, so the base is tagged first.
+        self.assertIn(['docker', 'tag', UP_NEW, 'ledgetop-engine-base:' + UP_NEW[7:19]], commands)
         self.assertIn(['docker', 'rm', 'container'], commands)
 
     def test_patch_failure_builds_nothing_and_removes_the_scratch_container(self):
@@ -230,6 +253,37 @@ class TestJobHealthTests(unittest.TestCase):
         self.assertFalse(self.node(test, idle=False).healthy(NEW))
         test.assert_not_called()
 
+    def test_test_job_retries_once_and_any_error_is_a_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch('ops.node_maintenance.real_directory', return_value=Path(directory)), \
+                    patch('ops.node_maintenance.read_manifest', return_value=([], 'x')):
+                outcomes = [OSError('disk full'), ('succeeded', {})]
+
+                def engine_run(*args):
+                    outcome = outcomes.pop(0)
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+                with patch('ops.node_maintenance.run_engine', side_effect=engine_run):
+                    test = engine_test_job({'photos': directory, 'manifest': 'm'}, Path(directory))
+                    self.assertTrue(test('engine'))
+                with patch('ops.node_maintenance.run_engine', side_effect=OSError('disk full')) as failing:
+                    self.assertFalse(test('engine'))
+                    self.assertEqual(failing.call_count, 2)
+
+    def test_finished_engine_tasks_count_as_idle_only_when_opted_in(self):
+        node = ComposeNode.__new__(ComposeNode)
+        codes = {'00000000-0000-0000-0000-000000000001': 40, '00000000-0000-0000-0000-000000000002': 50}
+        node.node = MagicMock()
+        node.node.json.side_effect = lambda method, path: {'status': {'code': codes[path.split('/')[2]]}}
+        tasks = [{'uuid': key} for key in codes]
+        node.args = SimpleNamespace(allow_terminal_tasks=True)
+        self.assertTrue(node.only_terminal(tasks))
+        codes['00000000-0000-0000-0000-000000000002'] = 20
+        self.assertFalse(node.only_terminal(tasks))
+        node.args = SimpleNamespace()
+        self.assertFalse(node.only_terminal([{'uuid': '00000000-0000-0000-0000-000000000001'}]))
+
     def test_no_test_job_keeps_existing_health(self):
         self.assertTrue(self.node(None).healthy(NEW))
 
@@ -238,7 +292,7 @@ class TestJobHealthTests(unittest.TestCase):
         with self.assertRaises(GateError):
             engine_test_job({'photos': '/x'}, Path('.'))
         with tempfile.TemporaryDirectory() as empty:
-            with self.assertRaises(Exception):
+            with self.assertRaises(SmokeError):
                 engine_test_job({'photos': empty, 'manifest': str(Path(empty) / 'missing.json')}, Path(empty))
 
 
@@ -287,8 +341,13 @@ class OsUpkeepTests(unittest.TestCase):
         self.jobs = []
         self.node = {'state': 'active', 'revision': 3, 'planId': None}
         self.api = MagicMock()
+        self.others = [{'id': 'local', 'state': 'active'}]
         self.api.json.side_effect = lambda method, path: (
-            {'jobs': list(self.jobs)} if path.endswith('/jobs') else {'node': dict(self.node)})
+            {'jobs': list(self.jobs)} if path.endswith('/jobs')
+            else {'nodes': [{'id': 'main', **self.node}, *self.others]} if path.endswith('/nodes')
+            else {'node': dict(self.node)})
+        self.engine_ready = True
+        self.finish_refused = False
         self.operator = MagicMock()
         self.operator.json.side_effect = self.coordinator
         self.begin_refused = False
@@ -311,13 +370,15 @@ class OsUpkeepTests(unittest.TestCase):
             self.node.update(state='active', revision=self.node['revision'] + 1)
             return {'node': dict(self.node)}
         if action == 'finish':
+            if self.finish_refused:
+                raise HTTPRefused('refused', 409)
             self.node.update(state='active' if payload['status'] == 'succeeded' else 'failed')
             return {'node': dict(self.node)}
         raise AssertionError(action)
 
     def upkeep(self, now=NOW):
         return os_upkeep.upkeep_pass(self.config, self.directory, self.api, self.operator, self.host,
-                                     lambda: self.test_passes, now=now)
+                                     lambda: self.test_passes, lambda: self.engine_ready, now=now)
 
     def actions(self):
         return [call.args[1].rsplit('/', 1)[1] for call in self.operator.json.call_args_list]
@@ -383,7 +444,7 @@ class OsUpkeepTests(unittest.TestCase):
         def starting():
             raise OSError('connection refused')
         result = os_upkeep.upkeep_pass(self.config, self.directory, self.api, self.operator, self.host, starting,
-                                       now=NOW)
+                                       lambda: True, now=NOW)
         self.assertEqual(result['status'], 'waiting_engine')
         self.assertEqual(self.node['state'], 'updating')
 
@@ -415,6 +476,66 @@ class OsUpkeepTests(unittest.TestCase):
         self.assertEqual(self.upkeep()['status'], 'rebooting')
         self.assertEqual(self.host.calls, [('reboot',)])
 
+    def test_busy_engine_gives_the_plan_back_before_begin(self):
+        self.engine_ready = False
+        self.assertEqual(self.upkeep()['status'], 'waiting_idle')
+        self.assertEqual(self.actions(), ['schedule', 'cancel'])
+        self.assertEqual((self.node['state'], self.host.calls), ('active', []))
+        self.assertFalse((self.directory / 'state.json').exists())
+
+    def test_waits_while_another_node_is_in_maintenance(self):
+        self.others = [{'id': 'local', 'state': 'updating'}]
+        self.assertEqual(self.upkeep()['status'], 'waiting_idle')
+        self.operator.json.assert_not_called()
+
+    def test_at_most_one_reboot_per_window(self):
+        self.upkeep()
+        self.host.boot = 'boot-2'
+        self.upkeep()
+        self.assertEqual(self.upkeep(NOW + timedelta(minutes=20))['status'], 'done_this_window')
+        self.assertEqual(self.host.calls.count(('reboot',)), 1)
+        self.assertEqual(self.upkeep(NOW + timedelta(days=7))['status'], 'rebooting')
+
+    def test_failed_package_install_keeps_node_out_and_never_reboots(self):
+        def broken(names):
+            raise os_upkeep.UpkeepError('command failed: apt-get')
+        self.host.upgrade = broken
+        result = self.upkeep()
+        self.assertEqual((result['status'], result['upgrade']), ('failed', 'failed'))
+        self.assertEqual(self.node['state'], 'failed')
+        self.assertNotIn(('reboot',), self.host.calls)
+        self.assertEqual(alert_value(self.directory, 'os_reboot'), '1')
+
+    def test_refused_finish_stops_once_for_a_person_without_retrying(self):
+        self.upkeep()
+        self.host.boot, self.finish_refused = 'boot-2', True
+        self.assertEqual(self.upkeep()['reason'], 'finish_refused')
+        self.assertEqual(alert_value(self.directory, 'os_reboot'), '1')
+        calls = len(self.operator.json.call_args_list)
+        self.assertEqual(self.upkeep()['status'], 'stopped')
+        self.assertEqual(len(self.operator.json.call_args_list), calls)
+
+    def test_config_rejects_zero_gpus_and_booleans(self):
+        good = {'nodeId': 'main', 'engineContainer': 'e', 'gpus': 1, 'window': {'weekday': 6, 'hour': 3, 'hours': 2}}
+        path = self.directory / 'config.json'
+        for bad in ({'gpus': 0}, {'gpus': True}, {'window': {'weekday': True, 'hour': 3, 'hours': 2}}):
+            path.write_text(json.dumps({**good, **bad}))
+            path.chmod(0o600)
+            with self.assertRaises(os_upkeep.UpkeepError):
+                os_upkeep.load_config(path)
+        path.write_text(json.dumps(good))
+        self.assertEqual(os_upkeep.load_config(path)['gpus'], 1)
+
+    def test_engine_idle_accepts_only_finished_tasks(self):
+        engine = MagicMock()
+        tasks = {'t1': 40, 't2': 30}
+        engine.json.side_effect = lambda method, path: (
+            {'taskQueueCount': 0} if path == '/info' else [{'uuid': key} for key in tasks] if path == '/task/list'
+            else {'status': {'code': tasks[path.split('/')[2]]}})
+        self.assertTrue(os_upkeep.engine_idle(engine))
+        tasks['t3'] = 20
+        self.assertFalse(os_upkeep.engine_idle(engine))
+
     def test_held_list_matches_the_unattended_upgrades_blacklist(self):
         text = (Path(os_upkeep.__file__).parent / 'host' / '52ledgetop-upkeep').read_text()
         block = text.split('Package-Blacklist {', 1)[1].split('};', 1)[0]
@@ -431,6 +552,9 @@ class OsUpkeepTests(unittest.TestCase):
         self.assertTrue(os_upkeep.in_window(window, sunday))
         self.assertFalse(os_upkeep.in_window(window, sunday + timedelta(hours=1)))
         self.assertFalse(os_upkeep.in_window(window, sunday + timedelta(days=1)))
+        self.assertEqual(os_upkeep.window_start(window, sunday), sunday.replace(hour=3).timestamp())
+        self.assertTrue(os_upkeep.in_window({'weekday': 6, 'hour': 23, 'hours': 2},
+                                            datetime(2026, 11, 30, 0, 30).astimezone()))
 
 
 class AlertFileTests(unittest.TestCase):

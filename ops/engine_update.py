@@ -111,8 +111,11 @@ def build(engine, upstream, docker, *, run=_run):
         # Refuses (nonzero) when upstream changed these files under the patch.
         run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(work / 'retention.patch')], cwd=source)
         run(['git', '-c', 'core.autocrlf=false', 'apply', str(work / 'retention.patch')], cwd=source)
+        # BuildKit reads `FROM sha256:...` as an image named "sha256"; build from a local tag.
+        base = 'ledgetop-engine-base:' + upstream[7:19]
+        docker(['docker', 'tag', upstream, base], timeout=60)
         (work / 'Dockerfile').write_text(
-            'FROM ' + upstream + '\n'
+            'FROM ' + base + '\n'
             + ''.join('COPY source/' + name + ' ' + ENGINE_ROOT + '/' + name + '\n' for name in PATCHED_FILES))
         docker(['docker', 'build', '--pull=false', '--tag', tag,
                 '--label', UPSTREAM_LABEL + '=' + upstream, '--label', PATCH_LABEL + '=' + digest,

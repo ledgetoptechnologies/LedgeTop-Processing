@@ -78,8 +78,16 @@ def engine_test_job(job, receipt):
     files, _ = read_manifest(job['manifest'], photos)
 
     def test(engine):
-        status, _ = run_engine(engine, files, photos, receipt / 'test-job.json', {'stage': 'test_job'})
-        return status == 'succeeded'
+        # Two tries: one transient upload error must not ban an upstream image.
+        for _ in range(2):
+            try:
+                status, _ = run_engine(engine, files, photos, receipt / 'test-job.json', {'stage': 'test_job'})
+            except Exception:
+                # Any error is a failed test, so the runner rolls back instead of stopping mid-swap.
+                status = 'failed'
+            if status == 'succeeded':
+                return True
+        return False
     return test
 
 
@@ -103,7 +111,8 @@ def run(root, api, operator, receipt, wait_seconds, drain_seconds=60, *, expecte
     args = SimpleNamespace(project=settings['project'], service=settings['service'],
         compose_file=str(root / 'compose.json'), node_origin='http://127.0.0.1:' + str(ingress.config['backendPort']),
         docker_engine_id=ingress.config['engineId'], node_port=3000,
-        test_job=engine_test_job(settings.get('testJob'), receipt))
+        test_job=engine_test_job(settings.get('testJob'), receipt),
+        allow_terminal_tasks='engineUpdate' in settings)
     adapter = ComposeNode(args, receipt)
     deadline = time.monotonic() + wait_seconds
     with lock(receipt), locked(root / 'ingress'):
