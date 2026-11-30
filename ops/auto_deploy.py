@@ -408,6 +408,8 @@ def engine_candidate(root, settings, engine, state, state_path, api, now):
         try:
             read_manifest(job['manifest'], real_directory(job['photos']))
         except (SmokeError, KeyError, TypeError):
+            state['engineCheckedAt'] = utc(now)
+            save(state_path, state)
             raise DeployError('testJob photos/manifest are not a valid test set') from None
     try:
         found = engine_update.candidate(engine, current, docker)
@@ -421,8 +423,13 @@ def engine_candidate(root, settings, engine, state, state_path, api, now):
         return ({'status': 'up_to_date', 'image': pin, 'upstream': current} if found is None
                 else {'status': 'not_newer', 'upstream': found['upstream']})
     jobs = api.json('GET', '/v1/prototype/jobs')['jobs']
-    if any(job['status'] == 'queued' or (job['status'] in ('running', 'held')
-                                         and job.get('nodeId') == settings['nodeId']) for job in jobs):
+    nodes = api.json('GET', '/v1/prototype/nodes')['nodes']
+    # Another node mid-maintenance may be the coordinator host about to restart,
+    # which would turn this engine's update into `held`.
+    if (any(job['status'] == 'queued' or (job['status'] in ('running', 'held')
+                                          and job.get('nodeId') == settings['nodeId']) for job in jobs)
+            or any(node['state'] in ('scheduled', 'draining', 'updating')
+                   for node in nodes if node['id'] != settings['nodeId'])):
         return {'status': 'waiting_idle', 'upstream': found['upstream']}
     state['engineCheckedAt'] = utc(now)
     save(state_path, state)

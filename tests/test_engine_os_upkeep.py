@@ -46,10 +46,13 @@ class EngineAutoDeployTests(unittest.TestCase):
         save(self.root / 'compose.json', {'services': {'node': {'image': OLD}}})
         self.node = {'state': 'active', 'revision': 4, 'planId': None, 'targetImage': None}
         self.jobs = []
+        self.others = [{'id': 'local', 'state': 'active'}]
         self.api = MagicMock()
         self.api.json.side_effect = lambda method, path: (
             {'authorityId': AUTHORITY} if path.endswith('/authority')
-            else {'jobs': list(self.jobs)} if path.endswith('/jobs') else {'node': dict(self.node)})
+            else {'jobs': list(self.jobs)} if path.endswith('/jobs')
+            else {'nodes': [{'id': 'main', **self.node}, *self.others]} if path.endswith('/nodes')
+            else {'node': dict(self.node)})
         self.upstream = UP_NEW
         self.built = []
         self.schedule = MagicMock(side_effect=self.scheduled)
@@ -116,6 +119,13 @@ class EngineAutoDeployTests(unittest.TestCase):
         self.jobs = [{'id': 'z', 'status': 'running', 'nodeId': 'local'}]
         self.assertEqual(self.deploy(NOW + timedelta(hours=2))['status'], 'succeeded')
 
+    def test_waits_while_another_node_is_mid_maintenance_but_not_for_a_failed_one(self):
+        self.others = [{'id': 'local', 'state': 'updating'}]
+        self.assertEqual(self.deploy()['status'], 'waiting_idle')
+        self.schedule.assert_not_called()
+        self.others = [{'id': 'local', 'state': 'failed'}]
+        self.assertEqual(self.deploy(NOW + timedelta(hours=1))['status'], 'succeeded')
+
     def test_failed_upstream_is_rolled_back_alerted_and_never_retried(self):
         self.run.return_value = {'status': 'failed', 'healthy': False, 'rollbackHealthy': True}
         self.assertEqual(self.deploy()['status'], 'failed')
@@ -152,6 +162,7 @@ class EngineAutoDeployTests(unittest.TestCase):
         self.assertEqual(result['status'], 'refused')
         self.assertIn('testJob', result['reason'])
         self.schedule.assert_not_called()
+        self.assertEqual(self.deploy(NOW + timedelta(hours=1))['status'], 'checked_recently')
 
     def test_unlabelled_pin_without_adopted_upstream_is_refused(self):
         del self.settings['engineUpdate']['adoptedUpstream']
@@ -487,6 +498,29 @@ class OsUpkeepTests(unittest.TestCase):
         self.others = [{'id': 'local', 'state': 'updating'}]
         self.assertEqual(self.upkeep()['status'], 'waiting_idle')
         self.operator.json.assert_not_called()
+        # A node left failed or held is not mid-maintenance and does not block forever.
+        self.others = [{'id': 'local', 'state': 'failed'}]
+        self.assertEqual(self.upkeep()['status'], 'rebooting')
+
+    def test_engine_error_during_idle_check_gives_the_plan_back(self):
+        def broken():
+            raise KeyError('uuid')
+        result = os_upkeep.upkeep_pass(self.config, self.directory, self.api, self.operator, self.host,
+                                       lambda: True, broken, now=NOW)
+        self.assertEqual(result['status'], 'waiting_idle')
+        self.assertEqual(self.actions(), ['schedule', 'cancel'])
+        self.assertEqual(self.node['state'], 'active')
+
+    def test_reboot_waits_for_a_direct_engine_task_after_the_install(self):
+        answers = [True, False]
+        ready = lambda: answers.pop(0) if answers else True
+        run = lambda: os_upkeep.upkeep_pass(self.config, self.directory, self.api, self.operator, self.host,
+                                            lambda: True, ready, now=NOW)
+        self.assertEqual(run()['status'], 'waiting_engine_idle')
+        self.assertEqual(self.host.calls, [('upgrade', ['linux-generic', 'nvidia-driver-595-open'])])
+        self.assertEqual(self.node['state'], 'updating')
+        self.assertEqual(run()['status'], 'rebooting')
+        self.assertEqual(self.host.calls[-1], ('reboot',))
 
     def test_at_most_one_reboot_per_window(self):
         self.upkeep()

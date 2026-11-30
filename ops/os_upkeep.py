@@ -51,6 +51,7 @@ HELD = ('linux-image', 'linux-headers', 'linux-modules', 'linux-generic', 'linux
         'nvidia-', 'libnvidia-', 'xserver-xorg-video-nvidia')
 UPGRADABLE = re.compile(r'^([a-z0-9][a-z0-9+.-]*)/\S+ ', re.M)
 BOOT_SECONDS = 30 * 60
+MAINTENANCE = ('scheduled', 'draining', 'updating')
 
 
 class UpkeepError(Exception):
@@ -125,11 +126,12 @@ def busy(api, config):
 
 
 def others_active(api, config):
-    """Every other node active: a coordinator-host reboot would turn another node's
+    """No other node mid-maintenance: a coordinator-host reboot would turn another node's
     update into `held`, and a node reboot during a coordinator self-update would
     lose its finish. Give each host a different window as well."""
     nodes = api.json('GET', '/v1/prototype/nodes')['nodes']
-    return all(node['state'] == 'active' for node in nodes if node['id'] != config['nodeId'])
+    # A long-failed or held node is not mid-maintenance and must not block upkeep forever.
+    return not any(node['state'] in MAINTENANCE for node in nodes if node['id'] != config['nodeId'])
 
 
 def engine_idle(engine):
@@ -168,6 +170,9 @@ def upkeep_pass(config, directory, api, operator, host, engine_test, engine_read
     stage = state.get('stage')
     if stage == 'rebooting':
         return after_boot(config, path, state, operator, host, engine_test)
+    if stage == 'upgraded':
+        # Reserved and installed; reboot once the engine has no direct task.
+        return reboot_when_idle(path, state, host, engine_ready)
     if stage is not None:
         # Interrupted or refused before the node went back: a person checks apt and the plan.
         return stop(config, path, state, stage, 'needs_inspection_' + stage)
@@ -200,7 +205,7 @@ def upkeep_pass(config, directory, api, operator, host, engine_test, engine_read
         return {'status': 'waiting_idle', 'packages': names}
     # The plan already stops new claims here; the engine itself must also be idle
     # (a task submitted to it directly is not a coordinator job).
-    if not engine_ready():
+    if not ready(engine_ready):
         return give_back()
     try:
         begun = operator.json('POST', route + '/begin', {
@@ -220,10 +225,27 @@ def upkeep_pass(config, directory, api, operator, host, engine_test, engine_read
             # Nothing rebooted, but packages may be half-installed: keep the node out for a person.
             return finish(config, path, state, operator, False,
                           {'healthy': False, 'rollbackPerformed': False, 'upgrade': 'failed', 'packages': names})
+    state['stage'] = 'upgraded'
+    save(path, state)
+    return reboot_when_idle(path, state, host, engine_ready)
+
+
+def ready(engine_ready):
+    try:
+        return engine_ready() is True
+    except Exception:
+        # An unreachable or malformed engine is not proof of idle.
+        return False
+
+
+def reboot_when_idle(path, state, host, engine_ready):
+    # Checked again right before the reboot: the install can take minutes.
+    if not ready(engine_ready):
+        return {'status': 'waiting_engine_idle', 'packages': state['packages']}
     state.update(stage='rebooting', bootId=host.boot_id())
     save(path, state)
     host.reboot()
-    return {'status': 'rebooting', 'packages': names}
+    return {'status': 'rebooting', 'packages': state['packages']}
 
 
 def finish(config, path, state, operator, healthy, result):

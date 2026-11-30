@@ -156,7 +156,7 @@ class ComposeNode:
     def only_terminal(self, tasks):
         """Finished tasks stay on the data volume across a swap; only an opted-in
         engine (args.allow_terminal_tasks) accepts them as idle."""
-        if getattr(self.args, 'allow_terminal_tasks', False) is not True or len(tasks) > 1000:
+        if getattr(self.args, 'allow_terminal_tasks', False) is not True or len(tasks) > 10000:
             return False
         for task in tasks:
             identifier = task.get('uuid') if isinstance(task, dict) else None

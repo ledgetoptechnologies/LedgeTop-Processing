@@ -338,7 +338,9 @@ patch, labelled with the upstream ID and patch hash. A patch that no longer
 applies, a failed pull or build, or an invalid `testJob` refuses the candidate
 before any plan exists (checked again the next day). The plan is created only
 while the coordinator has nothing queued and nothing running or held on this
-node, so a busy engine is never fenced; the next hourly pass tries again. For an
+node and no other node is mid-maintenance (scheduled, draining or updating), so
+a busy engine is never fenced and a coordinator-host restart cannot catch it
+mid-swap; the next hourly pass tries again. For an
 opted-in engine, finished NodeODX tasks (failed, completed, canceled) count as
 idle: they stay on the data volume across the swap, while queued or running
 tasks, uploads and extra processes still block it. The existing runner then
@@ -361,9 +363,12 @@ release upgrade is ever run (`ops/host/release-upgrades`). `ops/os_upkeep.py` (r
 `ops/host/ledgetop-os-upkeep.*`, config `/etc/ledgetop/os-upkeep.json`, see
 its docstring) acts only in the weekly quiet window and only when held
 upgrades or `/var/run/reboot-required` are pending and the node is idle as
-above (on the coordinator's own host: nothing unsettled on any node), every other
-node is `active`, and, once the plan stops new claims, the engine itself has no
-queued or running task. Give each host its own window. At most one reboot per
+above (on the coordinator's own host: nothing unsettled on any node), no other node
+is mid-maintenance (a node left `failed` or `held` does not block), and, once
+the plan stops new claims, the engine itself has no queued or running task
+(an unreadable engine counts as busy and the plan is given back). The engine
+is checked again right before the reboot; a task submitted directly during the
+install delays the reboot to a later pass. Give each host its own window. At most one reboot per
 window. It schedules a plan for the engine's current image, reserves it with `begin`
 (`selfUpdate` on the coordinator host, so the reservation and global fence
 survive the coordinator restarting with the PC), installs the held packages,
