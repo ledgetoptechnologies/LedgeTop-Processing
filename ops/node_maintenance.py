@@ -25,7 +25,8 @@ from types import SimpleNamespace
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from processing.container_update import ComposeNode, execute, lock, UpdateError
 from processing.node_gate import NodeGate, GateBusy, GateError as NodeGateError
-from processing.odx_smoke_worker import Client, HTTPRefused, HTTPUncertain, SmokeError
+from processing.odx_smoke_worker import (Client, HTTPRefused, HTTPUncertain, SmokeError, read_manifest,
+                                         real_directory, run_engine)
 from ops.node_ingress import Ingress, GateError, locked, save
 from processing import service_adapters
 from processing.service_adapters import service_kind
@@ -62,6 +63,26 @@ def idle_host_gate(api, node_id, engine_id, deadline):
         time.sleep(min(2, max(0, deadline - time.monotonic())))
 
 
+def engine_test_job(job, receipt):
+    """The tiny real job of `maintenance.json` `testJob`, or None.
+
+    `{"photos": dir, "manifest": file}`: 10-50 non-client JPEGs and their
+    sha256 manifest (processing/odx_smoke_worker.py). Validated before any
+    change, so a broken test set stops the update instead of failing a swap.
+    """
+    if job is None:
+        return None
+    if not isinstance(job, dict) or set(job) != {'photos', 'manifest'}:
+        raise GateError('testJob needs exactly photos and manifest')
+    photos = real_directory(job['photos'])
+    files, _ = read_manifest(job['manifest'], photos)
+
+    def test(engine):
+        status, _ = run_engine(engine, files, photos, receipt / 'test-job.json', {'stage': 'test_job'})
+        return status == 'succeeded'
+    return test
+
+
 def run(root, api, operator, receipt, wait_seconds, drain_seconds=60, *, expected_plan_id=None,
         expected_target=None):
     """Drain, replace and reopen for the eligible plan.
@@ -81,7 +102,8 @@ def run(root, api, operator, receipt, wait_seconds, drain_seconds=60, *, expecte
     node_id = settings['nodeId']
     args = SimpleNamespace(project=settings['project'], service=settings['service'],
         compose_file=str(root / 'compose.json'), node_origin='http://127.0.0.1:' + str(ingress.config['backendPort']),
-        docker_engine_id=ingress.config['engineId'], node_port=3000)
+        docker_engine_id=ingress.config['engineId'], node_port=3000,
+        test_job=engine_test_job(settings.get('testJob'), receipt))
     adapter = ComposeNode(args, receipt)
     deadline = time.monotonic() + wait_seconds
     with lock(receipt), locked(root / 'ingress'):

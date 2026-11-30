@@ -1,0 +1,9 @@
+[Unit]
+Description=LedgeTop engine auto-update (upstream checked daily; applied only when the engine is idle)
+
+[Timer]
+OnBootSec=15min
+OnUnitActiveSec=1h
+
+[Install]
+WantedBy=timers.target

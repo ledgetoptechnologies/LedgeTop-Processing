@@ -230,7 +230,10 @@ class ComposeNode:
         return isinstance(info, dict) and info.get('engine') == self.expected_engine
 
     def healthy(self, image):
-        return self.serving(image) and self.idle()
+        # An optional tiny real job (test_job(engine) -> bool) runs only once the
+        # engine is serving and idle; it removes its own task, so idle holds after.
+        test = getattr(self.args, 'test_job', None)
+        return self.serving(image) and self.idle() and (test is None or test(self.node)) and self.idle()
 
 
 def wait_healthy(adapter, image, seconds):

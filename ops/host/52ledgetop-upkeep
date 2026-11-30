@@ -1,0 +1,17 @@
+// LedgeTop processing node upkeep (install to /etc/apt/apt.conf.d/).
+// Daily unattended security patches continue; kernel and NVIDIA packages wait
+// for the quiet-window reboot in ops/os_upkeep.py. Keep equal to os_upkeep.HELD.
+Unattended-Upgrade::Package-Blacklist {
+    "linux-image";
+    "linux-headers";
+    "linux-modules";
+    "linux-generic";
+    "linux-signed";
+    "linux-objects-nvidia";
+    "linux-signatures-nvidia";
+    "linux-restricted-modules";
+    "nvidia-";
+    "libnvidia-";
+    "xserver-xorg-video-nvidia";
+};
+Unattended-Upgrade::Automatic-Reboot "false";

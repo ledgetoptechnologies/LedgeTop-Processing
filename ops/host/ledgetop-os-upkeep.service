@@ -1,0 +1,8 @@
+[Unit]
+Description=LedgeTop quiet-window kernel/NVIDIA updates and reboot
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/ledgetop-os-upkeep/source/ops/os_upkeep.py --config /etc/ledgetop/os-upkeep.json --state /var/lib/ledgetop-os-upkeep

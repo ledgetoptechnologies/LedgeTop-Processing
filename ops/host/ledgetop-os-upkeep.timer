@@ -1,0 +1,9 @@
+[Unit]
+Description=LedgeTop OS upkeep check (acts only in the quiet window, and after its own reboot)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target

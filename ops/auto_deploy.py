@@ -36,6 +36,8 @@ import re
 import subprocess
 import uuid
 
+from ops import engine_update
+from ops.upkeep_alert import set_alert
 from processing import release_packages, service_adapters
 from processing.container_update import save, UpdateError
 from processing.odx_smoke_worker import HTTPRefused, SmokeError
@@ -191,8 +193,23 @@ def auto_deploy(root, settings, api, *, schedule, lookup, run, wait_seconds, dra
         except Exception as error:
             # Runner and coordinator stops keep their own receipts; never replay.
             record(directory, {'status': 'stopped', 'error': type(error).__name__})
+            engine_alert(settings, 'stopped')
             raise
+        engine_alert(settings, result['status'])
         return record(directory, result)
+
+
+ALERTING = ('failed', 'refused', 'held', 'stopped')
+
+
+def engine_alert(settings, status):
+    """Raise the engine alert on any stop that needs a person; clear it on success."""
+    if settings.get('engineUpdate') is None or status not in (*ALERTING, 'succeeded', 'up_to_date'):
+        return
+    try:
+        set_alert(settings.get('alertDirectory'), 'engine_update', status in ALERTING)
+    except OSError:
+        pass  # The pass result and receipts stay authoritative.
 
 
 def record(directory, result):
@@ -201,19 +218,31 @@ def record(directory, result):
 
 
 def step(root, directory, settings, binding, api, *, schedule, lookup, run, wait_seconds, drain_seconds, now):
-    key = binding.get('package')
-    try:
-        release_packages.package(key)
-    except ValueError:
-        raise DeployError('autoDeploy.package must name a published package') from None
     try:
         kind = service_adapters.service_kind(settings)
     except UpdateError:
         raise DeployError('unknown service kind in maintenance.json; refusing') from None
-    if 'kind' not in settings or service_adapters.package_for(kind) != key:
-        # The runner's idle/health/rollback checks are per kind; a package is
-        # only ever deployed to a service declared as that package's kind.
-        raise DeployError('autoDeploy.package must match the declared service kind (coordinator or treedar)')
+    key = binding.get('package')
+    engine = None
+    if kind == 'odx':
+        # An engine has no published package: its candidate is the upstream
+        # image rebuilt with the retention patch (ops/engine_update.py).
+        try:
+            engine = engine_update.binding(settings)
+        except engine_update.EngineError as error:
+            raise DeployError(str(error)) from None
+        if engine is None or key is not None:
+            raise DeployError('a package needs a declared service kind (coordinator or treedar); '
+                              'an odx engine auto-deploys through engineUpdate')
+    else:
+        try:
+            release_packages.package(key)
+        except ValueError:
+            raise DeployError('autoDeploy.package must name a published package') from None
+        if 'kind' not in settings or service_adapters.package_for(kind) != key:
+            # The runner's idle/health/rollback checks are per kind; a package is
+            # only ever deployed to a service declared as that package's kind.
+            raise DeployError('autoDeploy.package must match the declared service kind (coordinator or treedar)')
     delay = binding.get('drainDelaySeconds', 0)
     if type(delay) is not int or not 0 <= delay <= 86400:
         raise DeployError('autoDeploy.drainDelaySeconds must be 0..86400')
@@ -263,23 +292,28 @@ def step(root, directory, settings, binding, api, *, schedule, lookup, run, wait
             # another plan targets the same image.
             return {'status': 'not_eligible', 'nodeState': node['state'],
                     **({'reason': 'other_plan'} if node['state'] in ('scheduled', 'draining') else {})}
-        candidate = resolve(key)
-        if candidate['ref'] != 'refs/heads/main' or candidate['event'] != 'push':
-            return {'status': 'ignored', 'reason': 'not_a_main_push', 'candidate': candidate}
-        pin = pinned(root, settings)
-        if candidate['imageId'] == pin:
-            return {'status': 'up_to_date', 'image': pin, 'runId': candidate['runId']}
-        current = identity(inspect(pin), key)
-        if current is None:
-            # First adoption of a package on a service is a reviewed manual
-            # step; the agent only upgrades a service already running it or
-            # the exact pin a person adopted.
-            if not adopted(directory, settings, key, pin):
-                raise DeployError('managed service is not running this package; adopt it manually first')
-            current = {'runId': 0}
-        floor = max(current['runId'], state.get('highestRunId', 0))
-        if candidate['runId'] <= floor:
-            return {'status': 'not_newer', 'runId': candidate['runId'], 'floor': floor}
+        if engine is not None:
+            candidate = engine_candidate(root, settings, engine, state, state_path, api, now)
+            if 'imageId' not in candidate:
+                return candidate
+        else:
+            candidate = resolve(key)
+            if candidate['ref'] != 'refs/heads/main' or candidate['event'] != 'push':
+                return {'status': 'ignored', 'reason': 'not_a_main_push', 'candidate': candidate}
+            pin = pinned(root, settings)
+            if candidate['imageId'] == pin:
+                return {'status': 'up_to_date', 'image': pin, 'runId': candidate['runId']}
+            current = identity(inspect(pin), key)
+            if current is None:
+                # First adoption of a package on a service is a reviewed manual
+                # step; the agent only upgrades a service already running it or
+                # the exact pin a person adopted.
+                if not adopted(directory, settings, key, pin):
+                    raise DeployError('managed service is not running this package; adopt it manually first')
+                current = {'runId': 0}
+            floor = max(current['runId'], state.get('highestRunId', 0))
+            if candidate['runId'] <= floor:
+                return {'status': 'not_newer', 'runId': candidate['runId'], 'floor': floor}
         drain = utc(now + timedelta(seconds=delay))
         # Compare-and-swap on the node revision just read; the request is saved
         # before it is sent so a lost response is reconciled by reading its receipt.
@@ -319,22 +353,22 @@ def step(root, directory, settings, binding, api, *, schedule, lookup, run, wait
         state.update(cancelled=pending, inProgress=None)
         save(state_path, state)
         return {'status': 'not_eligible', 'nodeState': node['state'], 'reason': 'plan_replaced',
-                'runId': pending['runId']}
+                'runId': pending.get('runId')}
     if node['state'] == 'active':
         if pinned(root, settings) == pending['imageId']:
             state.update(applied=pending, inProgress=None)
             save(state_path, state)
-            return {'status': 'succeeded', 'image': pending['imageId'], 'runId': pending['runId']}
+            return {'status': 'succeeded', 'image': pending['imageId'], 'runId': pending.get('runId')}
         # An operator cancelled the window: keep the run floor, never retry it.
         state.update(cancelled=pending, inProgress=None)
         save(state_path, state)
-        return {'status': 'cancelled', 'runId': pending['runId']}
+        return {'status': 'cancelled', 'runId': pending.get('runId')}
     if node['state'] not in ('scheduled', 'draining'):
-        return {'status': 'not_eligible', 'nodeState': node['state'], 'runId': pending['runId']}
+        return {'status': 'not_eligible', 'nodeState': node['state'], 'runId': pending.get('runId')}
 
     receipts = directory / 'receipts'
     receipts.mkdir(mode=0o700, exist_ok=True)
-    receipt = receipts / (str(pending['runId']) + '-' + pending['planId'])
+    receipt = receipts / (str(pending.get('runId', 'engine')) + '-' + pending['planId'])
     receipt.mkdir(mode=0o700, exist_ok=True)
     # The runner re-checks this exact plan and target on every poll and again
     # before ingress and the update.
@@ -344,8 +378,48 @@ def step(root, directory, settings, binding, api, *, schedule, lookup, run, wait
     elif result.get('status') == 'failed':
         # The runner already rolled back and left the node failed for review.
         state.update(failed=pending, inProgress=None)
+        if 'upstream' in pending:
+            # Never retry an upstream image that failed here.
+            state['failedUpstreams'] = [*state.get('failedUpstreams', []), pending['upstream']][-20:]
     save(state_path, state)
-    return {**result, 'runId': pending['runId'], 'commit': pending['commit'], 'receipt': receipt.name}
+    identity_fields = {name: pending[name] for name in ('runId', 'commit', 'upstream') if name in pending}
+    return {**result, **identity_fields, 'receipt': receipt.name}
+
+
+def engine_candidate(root, settings, engine, state, state_path, api, now):
+    """The engine candidate to schedule, or a result dict that ends this pass.
+
+    Upstream is checked at most daily. A new image is scheduled only while the
+    coordinator has nothing queued and nothing running or held on this node,
+    so the drain window never fences a busy engine; otherwise the next hourly
+    pass tries again.
+    """
+    checked = state.get('engineCheckedAt')
+    if checked and now - datetime.fromisoformat(checked.replace('Z', '+00:00')) < timedelta(
+            seconds=engine_update.CHECK_SECONDS):
+        return {'status': 'checked_recently', 'checkedAt': checked}
+    pin = pinned(root, settings)
+    current = engine_update.built_from(inspect(pin), engine)
+    if current is None:
+        raise DeployError('engine pin has no upstream label; set engineUpdate.adoptedUpstream after review')
+    try:
+        found = engine_update.candidate(engine, current, docker)
+    except engine_update.EngineError as error:
+        state['engineCheckedAt'] = utc(now)
+        save(state_path, state)
+        raise DeployError(str(error)) from None
+    if found is None or found['upstream'] in state.get('failedUpstreams', []):
+        state['engineCheckedAt'] = utc(now)
+        save(state_path, state)
+        return ({'status': 'up_to_date', 'image': pin, 'upstream': current} if found is None
+                else {'status': 'not_newer', 'upstream': found['upstream']})
+    jobs = api.json('GET', '/v1/prototype/jobs')['jobs']
+    if any(job['status'] == 'queued' or (job['status'] in ('running', 'held')
+                                         and job.get('nodeId') == settings['nodeId']) for job in jobs):
+        return {'status': 'waiting_idle', 'upstream': found['upstream']}
+    state['engineCheckedAt'] = utc(now)
+    save(state_path, state)
+    return found
 
 
 PLAN = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z')
@@ -359,8 +433,9 @@ def bind(state, settings, candidate, request, receipt):
             or receipt.get('authorityId') != request['authorityId']
             or not isinstance(receipt.get('planId'), str) or not PLAN.fullmatch(receipt['planId'])):
         raise DeployError('schedule receipt does not bind this request; inspect the node plan')
-    state.update(inProgress={**candidate, 'planId': receipt['planId'], 'requestId': request['requestId']},
-                 highestRunId=candidate['runId'])
+    state.update(inProgress={**candidate, 'planId': receipt['planId'], 'requestId': request['requestId']})
+    if 'runId' in candidate:
+        state['highestRunId'] = candidate['runId']
 
 
 def pinned(root, settings):
