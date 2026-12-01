@@ -135,6 +135,18 @@ def run(root, api, operator, receipt, wait_seconds, drain_seconds=60, *, expecte
         backend = json.loads(ingress.docker(['inspect', ingress.config['backendName']]))[0]
         if backend['Id'] != item['Id']:
             raise GateError('ingress and updater select different backends')
+
+        def give_back():
+            # Nothing was reserved or replaced: return the plan so the node is never left fenced.
+            current = api.json('GET', '/v1/prototype/nodes/' + node_id)['node']
+            if current['state'] in ('scheduled', 'draining') and current['planId'] == node['planId']:
+                operator.json('POST', '/v1/prototype/nodes/' + node_id + '/cancel',
+                              {'expectedRevision': current['revision'], 'planId': current['planId']})
+        if expected_plan_id is not None and not adapter.idle():
+            # Auto-deploy only plans when the coordinator has no work here, so a busy engine
+            # now means work outside it (a leftover upload, a direct task): don't close ingress.
+            give_back()
+            return {'status': 'given_back', 'reason': 'engine_not_idle', 'ingress': 'open'}
         adapter.image(node['targetImage'])
         state = {'stage': 'ingress_close_pending', 'planId': node['planId'], 'targetImage': node['targetImage']}
         save(receipt / 'managed-update.json', state)
@@ -157,6 +169,13 @@ def run(root, api, operator, receipt, wait_seconds, drain_seconds=60, *, expecte
                 expected_plan_id=node['planId'], expected_target=node['targetImage'])
             state.update(stage='update_returned', result=result)
             save(receipt / 'managed-update.json', state)
+            if result['status'] == 'waiting' and expected_plan_id is not None:
+                # execute() waits before `begin`, so the old engine still serves: reopen, then give back.
+                ingress.change(False, expected=item['Image'], seconds=drain_seconds)
+                give_back()
+                state['stage'] = 'given_back'
+                save(receipt / 'managed-update.json', state)
+                return {**result, 'status': 'given_back', 'ingress': 'open'}
             if result['status'] != 'succeeded':
                 return {**result, 'ingress': 'closed'}
             source = json.loads((root / 'compose.json').read_text())

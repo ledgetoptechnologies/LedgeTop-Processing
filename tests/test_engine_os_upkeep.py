@@ -135,6 +135,18 @@ class EngineAutoDeployTests(unittest.TestCase):
         self.assertEqual(self.deploy(NOW + timedelta(days=2))['status'], 'not_newer')
         self.schedule.assert_called_once()
 
+    def test_given_back_plan_alerts_and_is_retried_next_day_not_banned(self):
+        self.run.return_value = {'status': 'given_back', 'ingress': 'open'}
+        self.assertEqual(self.deploy()['status'], 'given_back')
+        self.assertEqual(alert_value(self.alerts, 'engine_update'), '1')
+        self.assertIsNone(self.state()['inProgress'])
+        self.assertNotIn('failedUpstreams', self.state())
+        self.node.update(state='active', planId=None)
+        self.assertEqual(self.deploy(NOW + timedelta(hours=1))['status'], 'checked_recently')
+        self.run.return_value = {'status': 'succeeded', 'image': NEW}
+        self.assertEqual(self.deploy(NOW + timedelta(hours=25))['status'], 'succeeded')
+        self.assertEqual(alert_value(self.alerts, 'engine_update'), '0')
+
     def test_patch_that_no_longer_applies_refuses_and_alerts(self):
         with patch.object(engine_update, 'candidate', side_effect=engine_update.EngineError('command failed: git')):
             result = self.deploy()

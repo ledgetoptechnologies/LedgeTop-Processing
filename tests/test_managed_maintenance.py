@@ -23,7 +23,7 @@ class ManagedMaintenanceTests(unittest.TestCase):
         self.new = 'sha256:' + 'b' * 64
         save(self.root / 'compose.json', {'services': {'node': {'image': self.old}}})
         self.api = MagicMock(origin='http://127.0.0.1:18080')
-        self.node = {'state': 'draining', 'notBefore': '2020-01-01T00:00:00Z',
+        self.node = {'state': 'draining', 'notBefore': '2020-01-01T00:00:00Z', 'revision': 7,
                      'planId': 'original-plan', 'targetImage': self.new}
         self.api.json.side_effect = lambda method, path: (
             {'jobs': []} if path.endswith('/jobs') else
@@ -32,7 +32,7 @@ class ManagedMaintenanceTests(unittest.TestCase):
         self.ingress.config = {'backendPort': 13004, 'backendName': 'owned', 'engineId': 'engine'}
         self.ingress.docker.return_value = json.dumps([{'Id': 'exact-backend'}])
         self.adapter = MagicMock()
-        self.adapter.inspect.return_value = {'Id': 'exact-backend'}
+        self.adapter.inspect.return_value = {'Id': 'exact-backend', 'Image': self.old}
         self.gate = MagicMock()
         self.gate.snapshot.return_value = {'reservation': None, 'nodeId': 'main',
             'coordinatorOrigin': self.api.origin, 'authorityId': 'authority'}
@@ -108,6 +108,38 @@ class ManagedMaintenanceTests(unittest.TestCase):
                 run(self.root, self.api, MagicMock(), self.receipt, 1)
             execute.assert_not_called()
             host.assert_not_called()
+        self.ingress.change.assert_called_once_with(True, seconds=60)
+
+    def bound(self, operator):
+        return run(self.root, self.api, operator, self.receipt, 0,
+                   expected_plan_id='original-plan', expected_target=self.new)
+
+    def test_auto_deploy_gives_back_a_never_idle_engine_without_closing_ingress(self):
+        # A leftover upload or direct task keeps the engine busy outside the coordinator.
+        self.adapter.idle.return_value = False
+        operator = MagicMock()
+        with self.context(), patch('ops.node_maintenance.execute') as execute:
+            self.assertEqual(self.bound(operator)['status'], 'given_back')
+            execute.assert_not_called()
+        self.ingress.change.assert_not_called()
+        operator.json.assert_called_once_with('POST', '/v1/prototype/nodes/main/cancel',
+                                              {'expectedRevision': 7, 'planId': 'original-plan'})
+
+    def test_auto_deploy_wait_timeout_reopens_ingress_and_gives_back(self):
+        operator = MagicMock()
+        with self.context(), patch('ops.node_maintenance.execute',
+                                   return_value={'status': 'waiting', 'nodeState': 'draining'}):
+            result = self.bound(operator)
+        self.assertEqual((result['status'], result['ingress']), ('given_back', 'open'))
+        self.assertEqual(self.ingress.change.call_args_list[-1].args, (False,))
+        self.assertEqual(self.ingress.change.call_args_list[-1].kwargs, {'expected': self.old, 'seconds': 60})
+        operator.json.assert_called_once_with('POST', '/v1/prototype/nodes/main/cancel',
+                                              {'expectedRevision': 7, 'planId': 'original-plan'})
+        self.assertEqual(json.loads((self.receipt / 'managed-update.json').read_text())['stage'], 'given_back')
+
+    def test_manual_wait_timeout_still_keeps_ingress_closed(self):
+        with self.context(), patch('ops.node_maintenance.execute', return_value={'status': 'waiting'}):
+            self.assertEqual(run(self.root, self.api, MagicMock(), self.receipt, 0)['ingress'], 'closed')
         self.ingress.change.assert_called_once_with(True, seconds=60)
 
     def test_non_contention_gate_error_is_not_retried(self):
