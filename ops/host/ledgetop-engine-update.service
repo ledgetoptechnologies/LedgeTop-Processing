@@ -1,0 +1,7 @@
+[Unit]
+Description=LedgeTop engine auto-update pass (systemd user unit of the operator user)
+
+[Service]
+Type=oneshot
+Environment=ROOT=%h/.local/share/ledgetop-processing-node
+ExecStart=/usr/bin/python3 ${ROOT}/source/ops/node_maintenance.py --root ${ROOT} --credentials ${ROOT}/maintenance.env auto-deploy --wait-seconds 3600

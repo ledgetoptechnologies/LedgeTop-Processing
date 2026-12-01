@@ -1,0 +1,3 @@
+[DEFAULT]
+# LedgeTop processing node: never offer or run an Ubuntu release upgrade.
+Prompt=never

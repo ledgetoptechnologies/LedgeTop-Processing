@@ -192,9 +192,10 @@ runner's own `replace(old)` plus the old image's health check. The plan,
 | `coordinator` | its own `GET /v1/prototype/unsettled` counts no `queued`, `running` or `held` job on any node (`cancelled`, `succeeded`, `failed` are settled) | exact container image, Docker health present and `healthy`, `/healthz` `ok`, unchanged authority ID, its self-update reservation and fence survived the restart, and a new image carries this repository's `coordinator` package labels | recreate the old pin (no labels needed) |
 | `treedar` | no running container of the Compose service or of the pinned image | `treedar --version` succeeds in a network-less, read-only, capability-free container of that image (it imports the CLI and its native stack), and a new image carries the `treedar` package labels | keep the old pin (no container is recreated) |
 
-- `odx` is the NodeODX/NodeODM path above, byte for byte. There is no
-  published odx package, so an odx service is never an auto-deploy target;
-  manual `schedule`/`run` are unchanged.
+- `odx` is the NodeODX/NodeODM path above. There is no published odx
+  package; an engine auto-deploys only through `engineUpdate`
+  ([engine auto-update](#engine-auto-update)). Manual `schedule`/`run` are
+  unchanged, except that a configured `testJob` is part of health.
 - `coordinator` and `treedar` have no engine ingress or host engine gate. They
   need `dockerEngineId` (the host's `docker info` ID) in `maintenance.json`;
   `containerPort` (default 8080) is the coordinator's container port, which
@@ -315,6 +316,80 @@ a labelled image, later upgrades rely on the labels, and any other unlabelled
 pin is refused again. To undo before the first upgrade, remove `autoDeploy`
 (and `kind`, if it was added) from `maintenance.json` and delete
 `adoption.json`.
+
+## Engine auto-update
+
+An odx engine opts in with `"autoDeploy": {}` plus `engineUpdate` and,
+optionally, `testJob` and `alertDirectory` in `maintenance.json`:
+
+```json
+"engineUpdate": {"upstream": "webodm/nodeodx:gpu", "patch": "nodeodx-main.patch",
+                 "adoptedUpstream": "sha256:UPSTREAM_IMAGE_THE_CURRENT_PIN_WAS_BUILT_FROM"},
+"testJob": {"photos": "/private/test-photos", "manifest": "/private/test-photos.json"},
+"alertDirectory": "/var/lib/node_exporter/textfile"
+```
+
+The `auto-deploy` pass (hourly user timer `ops/host/ledgetop-engine-update.*`)
+pulls the upstream tag at most once a day (`ops/engine_update.py`). When its
+image ID differs from the one the pin was built from (image label, or
+`adoptedUpstream` for the current unlabelled pin), it builds a child image:
+upstream plus `config.js` and `libs/TaskManager.js` patched by the retention
+patch, labelled with the upstream ID and patch hash. A patch that no longer
+applies, a failed pull or build, or an invalid `testJob` refuses the candidate
+before any plan exists (checked again the next day). The plan is created only
+while the coordinator has nothing queued and nothing running or held on this
+node and no other node is mid-maintenance (scheduled, draining or updating), so
+a busy engine is never fenced and a coordinator-host restart cannot catch it
+mid-swap; the next hourly pass tries again. For an
+opted-in engine, finished NodeODX tasks (failed, completed, canceled) count as
+idle: they stay on the data volume across the swap, while queued or running
+tasks, uploads and extra processes still block it. The existing runner then
+drains, swaps and checks health, which now includes the `testJob`: 10-50
+non-client JPEGs through `odx_smoke_worker.run_engine` (end at OpenSfM, low
+feature quality), whose task is removed afterwards, with one retry. Any failure
+rolls back to the old pin (whose health also runs the test job) and leaves the
+node `failed`; that upstream image is never tried again. A failed, refused, held
+or stopped pass sets the `engine_update` alert; only a later success or
+up-to-date pass clears it, so after inspecting a failure (and `resume`), delete
+`ledgetop-upkeep-engine-update.prom` in `alertDirectory`.
+
+## OS upkeep
+
+Unattended-upgrades keeps installing security patches daily. Kernel and NVIDIA
+packages are held out of it (`ops/host/52ledgetop-upkeep` in
+`/etc/apt/apt.conf.d/`, equal to `os_upkeep.HELD`), and
+`/etc/update-manager/release-upgrades` is set to `Prompt=never`; no Ubuntu
+release upgrade is ever run (`ops/host/release-upgrades`). `ops/os_upkeep.py` (root timer
+`ops/host/ledgetop-os-upkeep.*`, config `/etc/ledgetop/os-upkeep.json`, see
+its docstring) acts only in the weekly quiet window and only when held
+upgrades or `/var/run/reboot-required` are pending and the node is idle as
+above (on the coordinator's own host: nothing unsettled on any node), no other node
+is mid-maintenance (a node left `failed` or `held` does not block), and, once
+the plan stops new claims, the engine itself has no queued or running task
+(an unreadable engine counts as busy and the plan is given back). The engine
+is checked again right before the reboot; a task submitted directly during the
+install delays the reboot to a later pass. Give each host its own window. At most one reboot per
+window. It schedules a plan for the engine's current image, reserves it with `begin`
+(`selfUpdate` on the coordinator host, so the reservation and global fence
+survive the coordinator restarting with the PC), installs the held packages,
+and reboots. After boot it requires the configured GPU count from `nvidia-smi`
+and a passing test job, then finishes the plan: `succeeded` returns the node to
+rotation; `failed` keeps it out until a person inspects it and uses `resume`,
+and sets the `gpu` and/or `os_reboot` alert. Work that arrives between the idle
+check and `begin` cancels the plan. `apt-get` waits up to 10 minutes for the
+dpkg lock and never removes packages; if it still fails, nothing reboots and the
+plan finishes `failed`. A pass interrupted before its reboot, or whose `finish`
+the coordinator refuses (for example a node it set `held` on restart), keeps
+`/var/lib/ledgetop-os-upkeep/state.json` and stops every later pass with the
+`os_reboot` alert until a person resolves the node and deletes that file.
+
+## Upkeep alerts
+
+`ops/upkeep_alert.py` writes `ledgetop_upkeep_alert{check="engine_update"|"os_reboot"|"gpu"}`
+(1 needs a person, 0 cleared) as node_exporter textfile metrics, one file per
+check, in `alertDirectory`. node_exporter needs
+`--collector.textfile.directory` pointing there; the Engineering Hub
+Infrastructure page shows a set alert on that machine's card.
 
 ## Recovery limits
 

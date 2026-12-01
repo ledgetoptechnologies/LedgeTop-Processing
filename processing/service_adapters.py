@@ -18,8 +18,8 @@ Kinds:
 
 - `odx`: a NodeODX/NodeODM engine. `ComposeNode` exactly as before; it is the
   default when `maintenance.json` declares no kind, so existing hosts keep
-  their behaviour. There is no published odx package, so it is never an
-  auto-deploy target.
+  their behaviour. There is no published odx package; an engine auto-deploys
+  only through `engineUpdate` (ops/engine_update.py).
 - `coordinator`: the processing coordinator Compose service updating itself.
   Idle means the coordinator's own read-only `/v1/prototype/unsettled` count
   shows no queued, running or held job on any node (queued jobs are tolerated

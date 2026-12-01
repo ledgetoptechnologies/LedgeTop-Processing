@@ -146,12 +146,27 @@ class ComposeNode:
         tasks = self.node.json('GET', '/task/list')
         if (not isinstance(info, dict) or info.get('engine') != self.expected_engine
                 or type(info.get('taskQueueCount')) is not int or info['taskQueueCount'] != 0
-                or tasks != []):
+                or not isinstance(tasks, list) or (tasks and not self.only_terminal(tasks))):
             return False
         # Unfinished uploads are not necessarily registered tasks. Never remove
         # them automatically. The explicitly verified fixed layout is shared by
         # the supported NodeODX and NodeODM deployments.
         return self.uploads_idle(item['Id']) and self.processing_idle(item['Id'])
+
+    def only_terminal(self, tasks):
+        """Finished tasks stay on the data volume across a swap; only an opted-in
+        engine (args.allow_terminal_tasks) accepts them as idle."""
+        if getattr(self.args, 'allow_terminal_tasks', False) is not True or len(tasks) > 10000:
+            return False
+        for task in tasks:
+            identifier = task.get('uuid') if isinstance(task, dict) else None
+            if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f-]{36}', identifier):
+                return False
+            info = self.node.json('GET', '/task/' + identifier + '/info')
+            code = info.get('status', {}).get('code') if isinstance(info, dict) else None
+            if code not in (30, 40, 50):
+                return False
+        return True
 
     def uploads_idle(self, identifier):
         raw = self.docker(['docker', 'exec', identifier, '/bin/ls', '-A', '/var/www/tmp'])
@@ -230,7 +245,10 @@ class ComposeNode:
         return isinstance(info, dict) and info.get('engine') == self.expected_engine
 
     def healthy(self, image):
-        return self.serving(image) and self.idle()
+        # An optional tiny real job (test_job(engine) -> bool) runs only once the
+        # engine is serving and idle; it removes its own task, so idle holds after.
+        test = getattr(self.args, 'test_job', None)
+        return self.serving(image) and self.idle() and (test is None or test(self.node)) and self.idle()
 
 
 def wait_healthy(adapter, image, seconds):
