@@ -199,7 +199,7 @@ def auto_deploy(root, settings, api, *, schedule, lookup, run, wait_seconds, dra
         return record(directory, result)
 
 
-ALERTING = ('failed', 'refused', 'held', 'stopped')
+ALERTING = ('failed', 'refused', 'held', 'stopped', 'given_back')
 
 
 def engine_alert(settings, status):
@@ -375,6 +375,9 @@ def step(root, directory, settings, binding, api, *, schedule, lookup, run, wait
     result = run(receipt, wait_seconds, drain_seconds, pending['planId'], pending['imageId'])
     if result.get('status') == 'succeeded':
         state.update(applied=pending, inProgress=None)
+    elif result.get('status') == 'given_back':
+        # The runner cancelled its own plan untouched; the daily check offers it again.
+        state.update(givenBack=pending, inProgress=None)
     elif result.get('status') == 'failed':
         # The runner already rolled back and left the node failed for review.
         state.update(failed=pending, inProgress=None)

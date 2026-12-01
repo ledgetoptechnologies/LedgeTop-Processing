@@ -340,7 +340,13 @@ before any plan exists (checked again the next day). The plan is created only
 while the coordinator has nothing queued and nothing running or held on this
 node and no other node is mid-maintenance (scheduled, draining or updating), so
 a busy engine is never fenced and a coordinator-host restart cannot catch it
-mid-swap; the next hourly pass tries again. For an
+mid-swap; the next hourly pass tries again.
+If the engine itself is still not idle when the window opens (a leftover upload
+or a task submitted directly, outside the coordinator), the runner cancels its
+own plan without closing ingress; if it times out after closing ingress but
+before `begin`, it reopens ingress on the unchanged engine and cancels. Either
+way the pass ends `given_back`, raises the `engine_update` alert, and the next
+daily check offers the same upstream again; it is not banned. For an
 opted-in engine, finished NodeODX tasks (failed, completed, canceled) count as
 idle: they stay on the data volume across the swap, while queued or running
 tasks, uploads and extra processes still block it. The existing runner then
