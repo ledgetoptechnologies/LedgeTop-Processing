@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import http.client
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,18 @@ from .viewer_tasks import TaskStore, sync_directory, valid_processing_time
 
 class EngineUnavailable(OSError):
     pass
+
+
+# Retained engine readiness (R4): "ready" means the scheduler last observed the
+# engine ready, not that it is admitting work or that its container is healthy.
+READINESS_FRESH_SECONDS = 120
+READINESS_REASONS = frozenset(('not_configured', 'probe_failed', 'viewer_provider_signature_unsupported',
+                               'viewer_outputs_missing', 'options_unavailable'))
+SAFE_INTEGER = 2 ** 53 - 1
+
+
+def _bounded_int(value, minimum):
+    return value if type(value) is int and minimum <= value <= SAFE_INTEGER else None
 
 
 class NativeEngine:
@@ -215,6 +228,10 @@ class ViewerService:
         self._cleanup_thread = None
         self._disk_cache = {}
         self._disk_blocked = set()
+        # Readers take only this lock; never the scheduler or queue lock.
+        self._readiness_lock = threading.Lock()
+        self._readiness = {}
+        self._readiness_generation = uuid.uuid4().hex
 
     def disk_free(self, node):
         now = time.monotonic()
@@ -256,12 +273,18 @@ class ViewerService:
         # scheduler and queue use stable configured node IDs.
         return {'cluster': 'local', 'main': 'main'}.get(node_id, node_id)
 
-    def _catalog(self):
+    def _catalog(self, record=False):
         nodes = []
         for node in self.nodes:
+            if record:
+                # Stamp at probe start, so a slow completion can't make old /info look newer.
+                generation = self._readiness_generation
+                started = (time.monotonic(), datetime.now(timezone.utc).isoformat())
             health = self.probe(self._probe_role(node.node_id), node.origin, node.token)
             options = discover_node(node.node_id, node.origin, node.token, allow_dynamic=True)
             ready = health.get('ready') is True and options.get('available') is True
+            if record:
+                self._record_readiness(node.node_id, generation, started, ready, health, options)
             nodes.append({'nodeId': node.node_id, 'ready': ready, 'health': health,
                           'options': options.get('options', []) if ready else []})
         available = [node for node in nodes if node['ready']]
@@ -277,6 +300,50 @@ class ViewerService:
         # node's own fresh definitions before claiming a task.
         return {'ready': bool(available), 'reason': None if available else 'node_unavailable',
                 'nodes': nodes, 'commonOptions': safe}
+
+    def _record_readiness(self, node_id, generation, started, ready, health, options):
+        if ready:
+            reason = None
+        elif health.get('ready') is True:
+            reason = 'options_unavailable'
+        else:
+            reason = health.get('reason') if health.get('reason') in READINESS_REASONS else 'probe_failed'
+        engine = health.get('engine')
+        record = {'monotonic': started[0], 'observedAt': started[1], 'ready': ready, 'reason': reason,
+                  'engine': engine if engine in ('odx', 'odm') else ('other' if engine is not None else None),
+                  'engineTaskQueueCount': _bounded_int(health.get('taskQueueCount'), 0),
+                  'maxImages': _bounded_int(health.get('maxImages'), 1)}
+        with self._readiness_lock:
+            prior = self._readiness.get(node_id)
+            # A reset generation or a probe that started before the kept one never overwrites it.
+            if generation != self._readiness_generation or (prior and prior['monotonic'] >= started[0]):
+                return
+            self._readiness[node_id] = record
+
+    def reset_readiness(self):
+        with self._readiness_lock:
+            self._readiness_generation = uuid.uuid4().hex
+            self._readiness = {}
+
+    def engine_readiness(self, now=None):
+        """Last scheduler-observed engine readiness per configured node; never probes."""
+        with self._readiness_lock:
+            generation, records = self._readiness_generation, dict(self._readiness)
+        now = time.monotonic() if now is None else now
+        nodes = []
+        for node_id in self.node_order:
+            record = records.get(node_id)
+            age = None if record is None else now - record['monotonic']
+            if record is None or not math.isfinite(age) or age < 0:
+                nodes.append({'nodeId': node_id, 'state': 'unavailable', 'reason': None, 'engine': None,
+                              'engineTaskQueueCount': None, 'maxImages': None, 'observedAt': None,
+                              'ageSeconds': None})
+                continue
+            state = 'stale' if age >= READINESS_FRESH_SECONDS else ('ready' if record['ready'] else 'not_ready')
+            nodes.append({'nodeId': node_id, 'state': state, 'reason': record['reason'], 'engine': record['engine'],
+                          'engineTaskQueueCount': record['engineTaskQueueCount'], 'maxImages': record['maxImages'],
+                          'observedAt': record['observedAt'], 'ageSeconds': age})
+        return {'sourceGeneration': generation, 'nodes': nodes}
 
     def options(self):
         current = self._catalog()
@@ -749,7 +816,7 @@ class ViewerService:
                 else:
                     self._hold(task, 'submission_interrupted')
             if self._stop.is_set():return progressed
-            catalogue = self._catalog()
+            catalogue = self._catalog(record=True)
             snapshots = self._node_snapshots(catalogue)
             if not catalogue.get('ready'):
                 return progressed
@@ -845,6 +912,7 @@ class ViewerService:
     def start(self):
         if self._thread:
             raise RuntimeError('dispatcher already started')
+        self.reset_readiness()
         self._thread = threading.Thread(target=self._run, name='viewer-dispatch', daemon=True)
         self._thread.start()
         self._cleanup_thread = threading.Thread(target=self._run_cleanup, name='viewer-cleanup', daemon=True)

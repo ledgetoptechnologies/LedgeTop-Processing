@@ -170,7 +170,7 @@ class ViewerServiceTests(unittest.TestCase):
         self.queue = Queue(self.root / 'state', node_ids=('cluster', 'main'),
                            treedar_node_ids=('main',), viewer_enabled=True)
         self.service = ViewerService(self.queue, self.config, engines=self.engines, probe=self.probe)
-        self.service._catalog = lambda: {'ready': self.catalog_ready,
+        self.service._catalog = lambda record=False: {'ready': self.catalog_ready,
                                          'commonOptions': [dict(item) for item in self.option_catalog]}
 
     def set_cluster_max_photos(self, value):
