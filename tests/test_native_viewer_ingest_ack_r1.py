@@ -1,7 +1,8 @@
 """R1 (Hub eacf5a9b): coordinator + pinned Viewer ingest-to-ready with one lost ACK reply.
 
-The actual coordinator service and TLS facade serve a prebuilt synthetic 2D
-result. The pinned Viewer's ordinary worker ingests it to ready_for_review,
+The Viewer attempt starts from seeded submit state (repository transitions, not
+processSubmit); submit is not covered. The actual coordinator service and TLS
+facade serve a prebuilt synthetic 2D result. The pinned Viewer's ordinary worker ingests it to ready_for_review,
 which enqueues the durable ACK. The coordinator commits the first receipt and
 its reply is dropped; a restarted Viewer worker retries the same outbox row.
 Temporary databases, loopback TLS and synthetic bytes only.

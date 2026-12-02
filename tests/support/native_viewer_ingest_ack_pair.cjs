@@ -41,7 +41,8 @@ const provider = processing.upsertProvider({type: 'nodeodm', displayName: 'Synth
 const task = processing.createTask({projectId: project.id, datasetId: dataset.id, displayName: 'Synthetic R1 task'});
 // 2D-only: no required derivative jobs, so ingest goes straight to ready_for_review.
 const attempt = processing.createAttempt({taskId: task.id, providerId: provider.id, options: {'skip-3dmodel': true, dsm: true}});
-// The submit leg is the Viewer's own lifecycle; the coordinator task is created by the Python side.
+// Seeded submit state (repository transitions, not processSubmit): R1 covers ingest and the ACK only.
+// The coordinator task itself is created by the Python side.
 const submit = processing.claimJob('r1-submit'), init = processing.beginAttemptInitialization(submit.id, 'r1-submit', {freshTaskMissing: true});
 assert.equal(processing.acknowledgeAttemptInitialization(submit.id, 'r1-submit', init.generation, attempt.providerTaskId), true);
 assert.equal(processing.setSubmissionStateForJob(submit.id, 'r1-submit', 'committed', 1), true);
@@ -85,7 +86,7 @@ commands.on('line', async line => {
       // No reprocessing: one submit and one ingest job, one attempt, same result and receipt.
       assert.equal(count("SELECT COUNT(*) AS n FROM processing_jobs WHERE attempt_id=? AND job_type='submit'", attempt.id), 1);
       assert.equal(count("SELECT COUNT(*) AS n FROM processing_jobs WHERE attempt_id=? AND job_type='ingest'", attempt.id), 1);
-      assert.equal(count("SELECT COUNT(*) AS n FROM processing_jobs WHERE status IN ('pending','running')"), 0);
+      assert.deepEqual(db.prepare('SELECT DISTINCT status FROM processing_jobs').all().map(r => r.status), ['complete']);
       assert.equal(count('SELECT COUNT(*) AS n FROM processing_attempts WHERE task_id=?', task.id), 1);
       const current = processing.getAttempt(attempt.id);
       assert.deepEqual([current.status, current.resultModelId, current.resultModelVersionId], ['ready_for_review', ready.modelId, ready.versionId]);
