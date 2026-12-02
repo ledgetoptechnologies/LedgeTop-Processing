@@ -9,9 +9,13 @@ from pathlib import Path
 SOURCE_COMMIT = '80bb4be0a6fe293146dc5cc37091f0a27045211f'
 MANIFEST_SHA256 = '70f18634e4fcd5596a8edbca4714ecf22bb93f8086dca403b7903fd4f377a3d3'
 MANIFEST = Path(__file__).with_name('native_viewer_80bb_manifest.json')
+# Ops main for the R1 ingest-to-ready pair (Hub eacf5a9b); re-pin after Viewer V7 merges.
+PIN_4F28 = ('4f28e3edf0da2d3393671f3b698cc2955981c0b5',
+            'edd8fec4338e56979f15e1977352a11790ff12fa61af8e9e64f486e8a33f190e',
+            Path(__file__).with_name('native_viewer_4f28_manifest.json'))
 
 
-def verify_viewer_source(root):
+def verify_viewer_source(root, pin=(SOURCE_COMMIT, MANIFEST_SHA256, MANIFEST)):
     """Check all server files and two app-root dependencies against Git blobs.
 
     This proves the covered content, not the Git HEAD or unrelated repo files.
@@ -20,12 +24,13 @@ def verify_viewer_source(root):
     def reject():
         raise ValueError('Viewer source does not match the pinned test manifest')
 
-    raw = MANIFEST.read_bytes().replace(b'\r\n', b'\n')
-    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), MANIFEST_SHA256):
+    source_commit, manifest_sha256, manifest_path = pin
+    raw = manifest_path.read_bytes().replace(b'\r\n', b'\n')
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), manifest_sha256):
         reject()
     try:
         manifest = json.loads(raw)
-        if (manifest['sourceCommit'] != SOURCE_COMMIT
+        if (manifest['sourceCommit'] != source_commit
                 or manifest['algorithm'] != 'sha256-lf-normalized-text-v1'
                 or type(manifest['files']) is not dict or not manifest['files']):
             reject()
