@@ -6,13 +6,14 @@ with `maintenance.json` `"engineUpdate"`:
     {"upstream": "webodm/nodeodx:gpu", "patch": "nodeodx-main.patch",
      "adoptedUpstream": "sha256:<upstream image the current pin was built from>"}
 
-Once a day `auto-deploy` pulls the upstream tag, and when its image ID differs
-from the one the current pin was built from, builds a child image here: the
-upstream image with `config.js` and `libs/TaskManager.js` patched by the
-retention patch from `engines/node_scheduled_retention` (so
-`--disable_scheduled_cleanup` keeps working). A patch that no longer applies
+Once a day `auto-deploy` pulls the upstream tag, and when its image ID or the
+patch set differs from what the current pin was built from, builds a child image
+here: the upstream image with every patch of the binding's set (PATCH_SETS, from
+`engines/node_scheduled_retention`) applied to the files it changes, so
+`--disable_scheduled_cleanup` keeps working and GCP marks on photos outside a
+reconstruction no longer crash OpenSfM's bundle. A patch that no longer applies
 refuses the candidate. The child is labelled with the upstream image ID and the
-patch hash; `adoptedUpstream` stands in only while the pin has no such label.
+patch-set hash; `adoptedUpstream` stands in only while the pin has no such label.
 The child then goes through the same owned schedule and drain-window runner as
 any other auto-deploy; for odx that runner also runs the tiny test job.
 """
@@ -27,9 +28,16 @@ PATCHES = Path(__file__).resolve().parents[1] / 'engines' / 'node_scheduled_rete
 # shortcut: only NodeODX; the managed odx runner and ingress require /info engine "odx",
 # and NodeODM reports "odm". Add nodeodm-small.patch with an odm-aware runner when the
 # cluster engine gets a node_maintenance root.
-PATCH_NAMES = ('nodeodx-main.patch',)
-PATCHED_FILES = ('config.js', 'libs/TaskManager.js')
-ENGINE_ROOT = '/var/www'
+# Binding name -> patches applied in order: (patch file, root in the image, files it changes).
+PATCH_SETS = {
+    'nodeodx-main.patch': (
+        ('nodeodx-main.patch', '/var/www', ('config.js', 'libs/TaskManager.js')),
+        # ODX's C++ bundle throws "Accessing invalid ShotID" for GCP marks on photos that
+        # never joined the reconstruction; drop those marks before every GCP bundle.
+        ('opensfm-gcp-marks.patch', '/code/SuperBuild/install/bin/opensfm', ('opensfm/reconstruction.py',)),
+    ),
+}
+PATCH_NAMES = tuple(PATCH_SETS)
 UPSTREAM_LABEL = 'com.ledgetop.engine.upstream'
 PATCH_LABEL = 'com.ledgetop.engine.patch'
 REFERENCE = re.compile(r'[a-z0-9][a-z0-9._/-]{0,127}:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}\Z')
@@ -57,6 +65,20 @@ def binding(settings):
 
 def patch_bytes(name):
     return (PATCHES / name).read_bytes()
+
+
+def patch_digest(name):
+    """Hash of the binding's whole patch set (names and bytes, in order)."""
+    digest = hashlib.sha256()
+    for patch, _root, _files in PATCH_SETS[name]:
+        digest.update(patch.encode() + b'\0' + hashlib.sha256(patch_bytes(patch)).digest())
+    return digest.hexdigest()
+
+
+def identity(found):
+    """What a failed candidate is remembered by: the upstream image plus the patch set."""
+    # A candidate recorded before patch sets existed has no digest.
+    return found['upstream'] + '+' + found.get('patchDigest', '')
 
 
 def built_from(item, engine):
@@ -89,8 +111,8 @@ def upstream_image(engine, docker):
 
 def build(engine, upstream, docker, *, run=_run):
     """Build (or reuse) the patched child of `upstream`; returns its image ID."""
-    raw = patch_bytes(engine['patch'])
-    digest = hashlib.sha256(raw).hexdigest()
+    patches = PATCH_SETS[engine['patch']]
+    digest = patch_digest(engine['patch'])
     tag = 'ledgetop-engine:' + upstream[7:19] + '-' + digest[:12]
     try:
         existing = json.loads(docker(['docker', 'image', 'inspect', tag], timeout=60))[0]
@@ -101,25 +123,28 @@ def build(engine, upstream, docker, *, run=_run):
         return existing['Id']
     with tempfile.TemporaryDirectory(prefix='ledgetop-engine-') as work:
         work = Path(work)
-        source = work / 'source'
-        source.mkdir()
         container = docker(['docker', 'create', upstream], timeout=120).strip()
         try:
-            for name in PATCHED_FILES:
-                (source / name).parent.mkdir(parents=True, exist_ok=True)
-                docker(['docker', 'cp', container + ':' + ENGINE_ROOT + '/' + name, str(source / name)], timeout=120)
+            for index, (_patch, root, files) in enumerate(patches):
+                for name in files:
+                    target = work / ('source' + str(index)) / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    docker(['docker', 'cp', container + ':' + root + '/' + name, str(target)], timeout=120)
         finally:
             docker(['docker', 'rm', container], timeout=120)
-        (work / 'retention.patch').write_bytes(raw)
-        # Refuses (nonzero) when upstream changed these files under the patch.
-        run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(work / 'retention.patch')], cwd=source)
-        run(['git', '-c', 'core.autocrlf=false', 'apply', str(work / 'retention.patch')], cwd=source)
+        for index, (patch, _root, _files) in enumerate(patches):
+            (work / patch).write_bytes(patch_bytes(patch))
+            source = work / ('source' + str(index))
+            # Refuses (nonzero) when upstream changed these files under the patch.
+            run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(work / patch)], cwd=source)
+            run(['git', '-c', 'core.autocrlf=false', 'apply', str(work / patch)], cwd=source)
         # BuildKit reads `FROM sha256:...` as an image named "sha256"; build from a local tag.
         base = 'ledgetop-engine-base:' + upstream[7:19]
         docker(['docker', 'tag', upstream, base], timeout=60)
         (work / 'Dockerfile').write_text(
             'FROM ' + base + '\n'
-            + ''.join('COPY source/' + name + ' ' + ENGINE_ROOT + '/' + name + '\n' for name in PATCHED_FILES))
+            + ''.join('COPY source' + str(index) + '/' + name + ' ' + root + '/' + name + '\n'
+                      for index, (_patch, root, files) in enumerate(patches) for name in files))
         docker(['docker', 'build', '--pull=false', '--tag', tag,
                 '--label', UPSTREAM_LABEL + '=' + upstream, '--label', PATCH_LABEL + '=' + digest,
                 str(work)], timeout=1800)
@@ -129,10 +154,11 @@ def build(engine, upstream, docker, *, run=_run):
     return identifier
 
 
-def candidate(engine, current, docker):
-    """None when the pin is already built from the current upstream image."""
+def candidate(engine, current, current_patch, docker):
+    """None when the pin is already built from the current upstream image and patch set."""
     upstream = upstream_image(engine, docker)
-    if upstream == current:
+    digest = patch_digest(engine['patch'])
+    if upstream == current and current_patch == digest:
         return None
     return {'upstream': upstream, 'upstreamRef': engine['upstream'], 'patch': engine['patch'],
-            'imageId': build(engine, upstream, docker)}
+            'patchDigest': digest, 'imageId': build(engine, upstream, docker)}

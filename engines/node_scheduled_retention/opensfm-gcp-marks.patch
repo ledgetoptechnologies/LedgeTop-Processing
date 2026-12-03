@@ -1,0 +1,109 @@
+--- a/opensfm/reconstruction.py
++++ b/opensfm/reconstruction.py
+@@ -48,61 +48,105 @@ def log_bundle_stats(bundle_type: str, bundle_report: Dict[str, Any]) -> None:
+         bundle_report["num_points"],
+         bundle_report["num_reprojections"],
+     )
+ 
+     msg = f"Ran {bundle_type} bundle in {time_secs:.2f} secs."
+     if num_points > 0:
+         msg += f"with {num_images}/{num_points}/{num_reprojections} ({num_reprojections / num_points:.2f}) "
+         msg += "shots/points/proj. (avg. length)"
+ 
+     logger.debug(msg)
+ 
+ 
++_LEDGETOP_GCP_FIELDS = ("id", "survey_point_id", "has_altitude", "lla", "coordinates", "role", "std_dev")
++
++
++def ledgetop_gcp_in_reconstruction(
++    reconstruction: types.Reconstruction,
++    gcp: Optional[List[pymap.GroundControlPoint]],
++) -> List[pymap.GroundControlPoint]:
++    """LedgeTop patch: keep only GCP marks on shots of this reconstruction.
++
++    The C++ bundle (stochastic GCP seeding) looks up every mark's shot and throws
++    "Accessing invalid ShotID" for a photo that never joined. Marks outside the
++    reconstruction are dropped from a copy (the loaded list is shared by every
++    reconstruction), and points left without marks are dropped. Both are logged.
++    """
++    if not gcp:
++        return []
++    shots = reconstruction.shots
++    kept: List[pymap.GroundControlPoint] = []
++    dropped_marks = 0
++    dropped_points: List[str] = []
++    for point in gcp:
++        observations = [obs for obs in point.observations if obs.shot_id in shots]
++        if len(observations) == len(point.observations):
++            kept.append(point)
++            continue
++        dropped_marks += len(point.observations) - len(observations)
++        if not observations:
++            dropped_points.append(point.id)
++            continue
++        copy = pymap.GroundControlPoint()
++        for name in _LEDGETOP_GCP_FIELDS:
++            setattr(copy, name, getattr(point, name))
++        copy.observations = observations
++        kept.append(copy)
++    if dropped_marks:
++        logger.info(
++            "Dropped %d GCP marks on photos outside the reconstruction; "
++            "GCPs left without marks and dropped: %s",
++            dropped_marks, ", ".join(dropped_points) or "none",
++        )
++    return kept
++
++
+ def bundle(
+     reconstruction: types.Reconstruction,
+     camera_priors: Dict[str, pygeometry.Camera],
+     rig_camera_priors: Dict[str, pymap.RigCamera],
+     gcp: Optional[List[pymap.GroundControlPoint]],
+     grid_size: int,
+     config: Dict[str, Any],
+ ) -> Dict[str, Any]:
+     """Bundle adjust a reconstruction."""
+     report = pysfm.BAHelpers.bundle(
+         reconstruction.map,
+         dict(camera_priors),
+         dict(rig_camera_priors),
+-        gcp if gcp is not None else [],
++        ledgetop_gcp_in_reconstruction(reconstruction, gcp),
+         grid_size,
+         config,
+     )
+     log_bundle_stats("GLOBAL", report)
+     logger.debug(report["brief_report"])
+     for line in report["irls_report"]:
+         logger.debug(line)
+     return report
+ 
+ 
+ def bundle_with_gcp_annealing(
+     reconstruction: types.Reconstruction,
+     camera_priors: Dict[str, pygeometry.Camera],
+     rig_camera_priors: Dict[str, pymap.RigCamera],
+     gcp: List[pymap.GroundControlPoint],
+     grid_size: int,
+     config: Dict[str, Any],
+ ) -> Dict[str, Any]:
+     """Bundle adjust with graduated GCP weight annealing.
+ 
+     Runs multiple bundle passes with increasing GCP weight multipliers
+     to smoothly steer the reconstruction toward GCP constraints.
+     """
++    gcp = ledgetop_gcp_in_reconstruction(reconstruction, gcp)
+     annealing_steps = config.get("gcp_annealing_steps", [1.0])
+     base_weight = config["gcp_global_weight"]
+     report = {}
+     for i, multiplier in enumerate(annealing_steps):
+         step_config = config.copy()
+         step_config["gcp_global_weight"] = base_weight * multiplier
+         logger.info(f"Bundle adjustment step {i + 1}/{len(annealing_steps)}")
+         logger.debug(
+             "GCP annealing step %d/%d: weight_multiplier=%.2f, "
+             "effective_gcp_global_weight=%.4f",
+             i + 1, len(annealing_steps), multiplier,
+             step_config["gcp_global_weight"],

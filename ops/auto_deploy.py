@@ -382,8 +382,8 @@ def step(root, directory, settings, binding, api, *, schedule, lookup, run, wait
         # The runner already rolled back and left the node failed for review.
         state.update(failed=pending, inProgress=None)
         if 'upstream' in pending:
-            # Never retry an upstream image that failed here.
-            state['failedUpstreams'] = [*state.get('failedUpstreams', []), pending['upstream']][-20:]
+            # Never retry this upstream image with this patch set; a changed patch set may retry.
+            state['failedUpstreams'] = [*state.get('failedUpstreams', []), engine_update.identity(pending)][-20:]
     save(state_path, state)
     identity_fields = {name: pending[name] for name in ('runId', 'commit', 'upstream') if name in pending}
     return {**result, **identity_fields, 'receipt': receipt.name}
@@ -402,7 +402,8 @@ def engine_candidate(root, settings, engine, state, state_path, api, now):
             seconds=engine_update.CHECK_SECONDS):
         return {'status': 'checked_recently', 'checkedAt': checked}
     pin = pinned(root, settings)
-    current = engine_update.built_from(inspect(pin), engine)
+    item = inspect(pin)
+    current = engine_update.built_from(item, engine)
     if current is None:
         raise DeployError('engine pin has no upstream label; set engineUpdate.adoptedUpstream after review')
     job = settings.get('testJob')
@@ -415,12 +416,13 @@ def engine_candidate(root, settings, engine, state, state_path, api, now):
             save(state_path, state)
             raise DeployError('testJob photos/manifest are not a valid test set') from None
     try:
-        found = engine_update.candidate(engine, current, docker)
+        labels = (item.get('Config') or {}).get('Labels') or {}
+        found = engine_update.candidate(engine, current, labels.get(engine_update.PATCH_LABEL), docker)
     except (engine_update.EngineError, DeployError) as error:
         state['engineCheckedAt'] = utc(now)
         save(state_path, state)
         raise DeployError(str(error)) from None
-    if found is None or found['upstream'] in state.get('failedUpstreams', []):
+    if found is None or engine_update.identity(found) in state.get('failedUpstreams', []):
         state['engineCheckedAt'] = utc(now)
         save(state_path, state)
         return ({'status': 'up_to_date', 'image': pin, 'upstream': current} if found is None

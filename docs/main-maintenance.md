@@ -331,7 +331,7 @@ optionally, `testJob` and `alertDirectory` in `maintenance.json`:
 
 The `auto-deploy` pass (hourly user timer `ops/host/ledgetop-engine-update.*`)
 pulls the upstream tag at most once a day (`ops/engine_update.py`). When its
-image ID differs from the one the pin was built from (image label, or
+image ID or the binding's patch set differs from the one the pin was built from (image label, or
 `adoptedUpstream` for the current unlabelled pin), it builds a child image:
 upstream plus `config.js` and `libs/TaskManager.js` patched by the retention
 patch, labelled with the upstream ID and patch hash. A patch that no longer
@@ -458,3 +458,17 @@ The [replacement/rollback fixture](evidence/maintenance-fixture-20261027.json)
 also records retention of the preexisting cached base image.
 No real photo dataset was processed. ARM, Ollama and node exporter were preserved;
 DCGM exporter remains in its preexisting restart loop.
+
+### Engine patch set
+
+`engineUpdate.patch: "nodeodx-main.patch"` applies every patch of its set in
+`PATCH_SETS` (`ops/engine_update.py`), each checked with `git apply --check`
+before it is applied, and the child image's `com.ledgetop.engine.patch` label is
+the hash of the whole set. Changing the set rebuilds and schedules the child
+even when the upstream image has not moved. The set is:
+
+- `nodeodx-main.patch` (`/var/www`): keeps `--disable_scheduled_cleanup`.
+- `opensfm-gcp-marks.patch` (`/code/SuperBuild/install/bin/opensfm`): before
+  every GCP bundle, OpenSfM drops GCP marks on photos that are not in the
+  reconstruction and GCPs left without marks, and logs what it dropped. ODX's
+  C++ bundle otherwise throws `Accessing invalid ShotID` (ODX 3.8.7).
