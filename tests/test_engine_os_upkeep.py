@@ -75,7 +75,7 @@ class EngineAutoDeployTests(unittest.TestCase):
         def acquired(directory):
             yield True
 
-        def build(engine, upstream, docker):
+        def build(engine, upstream, docker, snapshot=None):
             self.built.append(upstream)
             return NEW
         with ExitStack() as stack:
@@ -258,6 +258,44 @@ class EngineBuildTests(unittest.TestCase):
             engine_update.build({'patch': 'nodeodx-main.patch'}, UP_NEW, docker, run=run)
         self.assertFalse(any(args[1] == 'build' for args in commands))
         self.assertIn(['docker', 'rm', 'container'], commands)
+
+    def test_patch_set_digest_binds_roots_files_and_bytes(self):
+        name = 'nodeodx-main.patch'
+        base = engine_update.patch_digest(name)
+        self.assertEqual(engine_update.patch_digest(name), base)  # same inputs, same digest
+        original = engine_update.PATCH_SETS[name]
+        moved_root = ((original[0][0], '/srv/www', original[0][2]), *original[1:])
+        fewer_files = ((original[0][0], original[0][1], original[0][2][:1]), *original[1:])
+        for changed in (moved_root, fewer_files, original[:1]):
+            with self.subTest(changed=changed), patch.dict(engine_update.PATCH_SETS, {name: changed}):
+                self.assertNotEqual(engine_update.patch_digest(name), base)
+
+    def test_destination_only_change_rebuilds_instead_of_reusing(self):
+        name = 'nodeodx-main.patch'
+        old = engine_update.patch_digest(name)
+        original = engine_update.PATCH_SETS[name]
+        moved_root = ((original[0][0], '/srv/www', original[0][2]), *original[1:])
+        built = []
+        with patch.dict(engine_update.PATCH_SETS, {name: moved_root}),                 patch.object(engine_update, 'upstream_image', return_value=UP_OLD),                 patch.object(engine_update, 'build', side_effect=lambda e, u, d, snapshot: built.append(snapshot) or NEW):
+            found = engine_update.candidate({'upstream': 'webodm/nodeodx:gpu', 'patch': name}, UP_OLD, old, MagicMock())
+        self.assertIsNotNone(found)
+        self.assertEqual(built[0][1], found['patchDigest'])
+        self.assertEqual(built[0][0][0][1], '/srv/www')  # the build uses the snapshot it was compared with
+
+    def test_build_applies_the_snapshot_bytes_not_a_later_file_read(self):
+        snapshot = ((('nodeodx-main.patch', '/var/www', ('config.js',), b'snapshot bytes'),), 'd' * 64)
+        written = []
+
+        def docker(args, timeout=0):
+            if args[1:3] == ['image', 'inspect'] and '--format' not in args:
+                raise agent.DeployError('missing')
+            return 'container' + chr(10) if args[1] == 'create' else (NEW + chr(10) if '--format' in args else '')
+
+        def run(args, cwd=None):
+            written.append(Path(args[-1]).read_bytes())
+        with patch.object(engine_update, 'patch_bytes', side_effect=AssertionError('read after snapshot')):
+            engine_update.build({'patch': 'nodeodx-main.patch'}, UP_NEW, docker, run=run, snapshot=snapshot)
+        self.assertEqual(written, [b'snapshot bytes', b'snapshot bytes'])
 
     def test_existing_child_with_matching_labels_is_reused(self):
         digest = engine_update.patch_digest('nodeodx-main.patch')

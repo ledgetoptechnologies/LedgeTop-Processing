@@ -67,12 +67,21 @@ def patch_bytes(name):
     return (PATCHES / name).read_bytes()
 
 
+def patch_set(name):
+    """The binding's patch set read once: ((patch, root, files, bytes), ...) and its digest.
+
+    The digest covers every effective build input in order (patch name, image root,
+    target files and patch bytes), so changing any of them rebuilds the child. One
+    snapshot is used for the comparison, the label and the application.
+    """
+    entries = tuple((patch, root, tuple(files), patch_bytes(patch)) for patch, root, files in PATCH_SETS[name])
+    canonical = json.dumps([[patch, root, list(files), hashlib.sha256(raw).hexdigest()]
+                            for patch, root, files, raw in entries], separators=(',', ':'))
+    return entries, hashlib.sha256(b'ltds-engine-patch-set-v1' + bytes(1) + canonical.encode()).hexdigest()
+
+
 def patch_digest(name):
-    """Hash of the binding's whole patch set (names and bytes, in order)."""
-    digest = hashlib.sha256()
-    for patch, _root, _files in PATCH_SETS[name]:
-        digest.update(patch.encode() + b'\0' + hashlib.sha256(patch_bytes(patch)).digest())
-    return digest.hexdigest()
+    return patch_set(name)[1]
 
 
 def identity(found):
@@ -109,10 +118,9 @@ def upstream_image(engine, docker):
     return identifier
 
 
-def build(engine, upstream, docker, *, run=_run):
+def build(engine, upstream, docker, *, run=_run, snapshot=None):
     """Build (or reuse) the patched child of `upstream`; returns its image ID."""
-    patches = PATCH_SETS[engine['patch']]
-    digest = patch_digest(engine['patch'])
+    patches, digest = snapshot or patch_set(engine['patch'])
     tag = 'ledgetop-engine:' + upstream[7:19] + '-' + digest[:12]
     try:
         existing = json.loads(docker(['docker', 'image', 'inspect', tag], timeout=60))[0]
@@ -125,15 +133,15 @@ def build(engine, upstream, docker, *, run=_run):
         work = Path(work)
         container = docker(['docker', 'create', upstream], timeout=120).strip()
         try:
-            for index, (_patch, root, files) in enumerate(patches):
+            for index, (_patch, root, files, _raw) in enumerate(patches):
                 for name in files:
                     target = work / ('source' + str(index)) / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     docker(['docker', 'cp', container + ':' + root + '/' + name, str(target)], timeout=120)
         finally:
             docker(['docker', 'rm', container], timeout=120)
-        for index, (patch, _root, _files) in enumerate(patches):
-            (work / patch).write_bytes(patch_bytes(patch))
+        for index, (patch, _root, _files, raw) in enumerate(patches):
+            (work / patch).write_bytes(raw)
             source = work / ('source' + str(index))
             # Refuses (nonzero) when upstream changed these files under the patch.
             run(['git', '-c', 'core.autocrlf=false', 'apply', '--check', str(work / patch)], cwd=source)
@@ -144,7 +152,7 @@ def build(engine, upstream, docker, *, run=_run):
         (work / 'Dockerfile').write_text(
             'FROM ' + base + '\n'
             + ''.join('COPY source' + str(index) + '/' + name + ' ' + root + '/' + name + '\n'
-                      for index, (_patch, root, files) in enumerate(patches) for name in files))
+                      for index, (_patch, root, files, _raw) in enumerate(patches) for name in files))
         docker(['docker', 'build', '--pull=false', '--tag', tag,
                 '--label', UPSTREAM_LABEL + '=' + upstream, '--label', PATCH_LABEL + '=' + digest,
                 str(work)], timeout=1800)
@@ -156,9 +164,9 @@ def build(engine, upstream, docker, *, run=_run):
 
 def candidate(engine, current, current_patch, docker):
     """None when the pin is already built from the current upstream image and patch set."""
+    snapshot = patch_set(engine['patch'])
     upstream = upstream_image(engine, docker)
-    digest = patch_digest(engine['patch'])
-    if upstream == current and current_patch == digest:
+    if upstream == current and current_patch == snapshot[1]:
         return None
     return {'upstream': upstream, 'upstreamRef': engine['upstream'], 'patch': engine['patch'],
-            'patchDigest': digest, 'imageId': build(engine, upstream, docker)}
+            'patchDigest': snapshot[1], 'imageId': build(engine, upstream, docker, snapshot=snapshot)}

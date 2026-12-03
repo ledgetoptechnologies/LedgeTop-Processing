@@ -1,6 +1,6 @@
 --- a/opensfm/reconstruction.py
 +++ b/opensfm/reconstruction.py
-@@ -48,61 +48,105 @@ def log_bundle_stats(bundle_type: str, bundle_report: Dict[str, Any]) -> None:
+@@ -48,61 +48,106 @@ def log_bundle_stats(bundle_type: str, bundle_report: Dict[str, Any]) -> None:
          bundle_report["num_points"],
          bundle_report["num_reprojections"],
      )
@@ -35,19 +35,20 @@
 +    dropped_points: List[str] = []
 +    for point in gcp:
 +        observations = [obs for obs in point.observations if obs.shot_id in shots]
-+        if len(observations) == len(point.observations):
-+            kept.append(point)
-+            continue
 +        dropped_marks += len(point.observations) - len(observations)
 +        if not observations:
++            # Also a point the loader returned with no marks at all.
 +            dropped_points.append(point.id)
++            continue
++        if len(observations) == len(point.observations):
++            kept.append(point)
 +            continue
 +        copy = pymap.GroundControlPoint()
 +        for name in _LEDGETOP_GCP_FIELDS:
 +            setattr(copy, name, getattr(point, name))
 +        copy.observations = observations
 +        kept.append(copy)
-+    if dropped_marks:
++    if dropped_marks or dropped_points:
 +        logger.info(
 +            "Dropped %d GCP marks on photos outside the reconstruction; "
 +            "GCPs left without marks and dropped: %s",

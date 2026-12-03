@@ -106,6 +106,16 @@ class OpenSfMGcpMarksPatchTests(unittest.TestCase):
         self.assertIn('Dropped 2 GCP marks', logs.output[0])
         self.assertIn('GCP-3', logs.output[0])
 
+    def test_point_loaded_without_marks_is_dropped_and_logged(self):
+        # The pinned JSON loader accepts a point with an empty observations list.
+        ba = FakeBA()
+        bundle = load(self.post, ('ledgetop_gcp_in_reconstruction', 'bundle'), ba)['bundle']
+        with self.assertLogs('opensfm.reconstruction', 'INFO') as logs:
+            bundle(self.rec, {}, {}, [FakeGCP('GCP-1', ('A.JPG',)), FakeGCP('EMPTY', ())], 0, {})
+        self.assertEqual([p.id for p in ba.received], ['GCP-1'])
+        self.assertIn('Dropped 0 GCP marks', logs.output[0])
+        self.assertIn('EMPTY', logs.output[0])
+
     def test_nothing_to_drop_passes_the_same_points_without_logging(self):
         ba = FakeBA()
         helper = load(self.post, ('ledgetop_gcp_in_reconstruction',), ba)['ledgetop_gcp_in_reconstruction']
