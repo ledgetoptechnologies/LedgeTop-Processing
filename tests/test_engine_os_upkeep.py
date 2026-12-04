@@ -57,6 +57,7 @@ class EngineAutoDeployTests(unittest.TestCase):
         self.built = []
         self.schedule = MagicMock(side_effect=self.scheduled)
         self.run = MagicMock(return_value={'status': 'succeeded', 'image': NEW})
+        self.pin_labels = {}
 
     def tearDown(self):
         self.temp.cleanup()
@@ -74,11 +75,11 @@ class EngineAutoDeployTests(unittest.TestCase):
         def acquired(directory):
             yield True
 
-        def build(engine, upstream, docker):
+        def build(engine, upstream, docker, snapshot=None):
             self.built.append(upstream)
             return NEW
         with ExitStack() as stack:
-            stack.enter_context(patch.object(agent, 'inspect', return_value={'Id': OLD, 'Config': {'Labels': {}}}))
+            stack.enter_context(patch.object(agent, 'inspect', return_value={'Id': OLD, 'Config': {'Labels': self.pin_labels}}))
             stack.enter_context(patch.object(agent, 'agent_lock', acquired))
             stack.enter_context(patch.object(engine_update, 'upstream_image', side_effect=lambda e, d: self.upstream))
             stack.enter_context(patch.object(engine_update, 'build', side_effect=build))
@@ -100,12 +101,24 @@ class EngineAutoDeployTests(unittest.TestCase):
 
     def test_same_upstream_is_up_to_date_and_not_rebuilt(self):
         self.upstream = UP_OLD
+        self.pin_labels.update({engine_update.UPSTREAM_LABEL: UP_OLD,
+                                engine_update.PATCH_LABEL: engine_update.patch_digest('nodeodx-main.patch')})
         self.assertEqual(self.deploy()['status'], 'up_to_date')
         self.assertEqual(self.built, [])
         self.schedule.assert_not_called()
 
+    def test_same_upstream_with_an_older_patch_set_is_rebuilt_and_scheduled(self):
+        # e.g. a new engine patch while upstream has not moved.
+        self.upstream = UP_OLD
+        self.pin_labels.update({engine_update.UPSTREAM_LABEL: UP_OLD, engine_update.PATCH_LABEL: 'a' * 64})
+        self.assertEqual(self.deploy()['status'], 'succeeded')
+        self.assertEqual(self.built, [UP_OLD])
+        self.assertEqual(self.state()['applied']['patchDigest'], engine_update.patch_digest('nodeodx-main.patch'))
+
     def test_upstream_is_checked_at_most_daily(self):
         self.upstream = UP_OLD
+        self.pin_labels.update({engine_update.UPSTREAM_LABEL: UP_OLD,
+                                engine_update.PATCH_LABEL: engine_update.patch_digest('nodeodx-main.patch')})
         self.deploy()
         self.assertEqual(self.deploy(NOW + timedelta(hours=23))['status'], 'checked_recently')
         self.assertEqual(self.deploy(NOW + timedelta(hours=25))['status'], 'up_to_date')
@@ -130,7 +143,7 @@ class EngineAutoDeployTests(unittest.TestCase):
         self.run.return_value = {'status': 'failed', 'healthy': False, 'rollbackHealthy': True}
         self.assertEqual(self.deploy()['status'], 'failed')
         self.assertEqual(alert_value(self.alerts, 'engine_update'), '1')
-        self.assertEqual(self.state()['failedUpstreams'], [UP_NEW])
+        self.assertEqual(self.state()['failedUpstreams'], [UP_NEW + '+' + engine_update.patch_digest('nodeodx-main.patch')])
         self.node.update(state='active')
         self.assertEqual(self.deploy(NOW + timedelta(days=2))['status'], 'not_newer')
         self.schedule.assert_called_once()
@@ -216,8 +229,13 @@ class EngineBuildTests(unittest.TestCase):
         identifier = engine_update.build({'patch': 'nodeodx-main.patch'}, UP_NEW, docker,
                                          run=lambda args, cwd=None: applied.append((args[-2:], cwd)))
         self.assertEqual(identifier, NEW)
-        self.assertEqual([args[0] for args, _ in applied], ['--check', 'apply'])
-        self.assertTrue(all(args[1].endswith('retention.patch') for args, _ in applied))
+        # Every patch of the set, in order, each checked before it is applied.
+        self.assertEqual([(args[0], Path(args[1]).name) for args, _ in applied],
+                         [('--check', 'nodeodx-main.patch'), ('apply', 'nodeodx-main.patch'),
+                          ('--check', 'opensfm-gcp-marks.patch'), ('apply', 'opensfm-gcp-marks.patch')])
+        copied = [args[2] for args in commands if args[1] == 'cp']
+        self.assertEqual(copied, ['container:/var/www/config.js', 'container:/var/www/libs/TaskManager.js',
+                                  'container:/code/SuperBuild/install/bin/opensfm/opensfm/reconstruction.py'])
         build = next(args for args in commands if args[1] == 'build')
         self.assertIn(engine_update.UPSTREAM_LABEL + '=' + UP_NEW, build)
         self.assertTrue(any(value.startswith(engine_update.PATCH_LABEL + '=') for value in build))
@@ -241,8 +259,46 @@ class EngineBuildTests(unittest.TestCase):
         self.assertFalse(any(args[1] == 'build' for args in commands))
         self.assertIn(['docker', 'rm', 'container'], commands)
 
+    def test_patch_set_digest_binds_roots_files_and_bytes(self):
+        name = 'nodeodx-main.patch'
+        base = engine_update.patch_digest(name)
+        self.assertEqual(engine_update.patch_digest(name), base)  # same inputs, same digest
+        original = engine_update.PATCH_SETS[name]
+        moved_root = ((original[0][0], '/srv/www', original[0][2]), *original[1:])
+        fewer_files = ((original[0][0], original[0][1], original[0][2][:1]), *original[1:])
+        for changed in (moved_root, fewer_files, original[:1]):
+            with self.subTest(changed=changed), patch.dict(engine_update.PATCH_SETS, {name: changed}):
+                self.assertNotEqual(engine_update.patch_digest(name), base)
+
+    def test_destination_only_change_rebuilds_instead_of_reusing(self):
+        name = 'nodeodx-main.patch'
+        old = engine_update.patch_digest(name)
+        original = engine_update.PATCH_SETS[name]
+        moved_root = ((original[0][0], '/srv/www', original[0][2]), *original[1:])
+        built = []
+        with patch.dict(engine_update.PATCH_SETS, {name: moved_root}),                 patch.object(engine_update, 'upstream_image', return_value=UP_OLD),                 patch.object(engine_update, 'build', side_effect=lambda e, u, d, snapshot: built.append(snapshot) or NEW):
+            found = engine_update.candidate({'upstream': 'webodm/nodeodx:gpu', 'patch': name}, UP_OLD, old, MagicMock())
+        self.assertIsNotNone(found)
+        self.assertEqual(built[0][1], found['patchDigest'])
+        self.assertEqual(built[0][0][0][1], '/srv/www')  # the build uses the snapshot it was compared with
+
+    def test_build_applies_the_snapshot_bytes_not_a_later_file_read(self):
+        snapshot = ((('nodeodx-main.patch', '/var/www', ('config.js',), b'snapshot bytes'),), 'd' * 64)
+        written = []
+
+        def docker(args, timeout=0):
+            if args[1:3] == ['image', 'inspect'] and '--format' not in args:
+                raise agent.DeployError('missing')
+            return 'container' + chr(10) if args[1] == 'create' else (NEW + chr(10) if '--format' in args else '')
+
+        def run(args, cwd=None):
+            written.append(Path(args[-1]).read_bytes())
+        with patch.object(engine_update, 'patch_bytes', side_effect=AssertionError('read after snapshot')):
+            engine_update.build({'patch': 'nodeodx-main.patch'}, UP_NEW, docker, run=run, snapshot=snapshot)
+        self.assertEqual(written, [b'snapshot bytes', b'snapshot bytes'])
+
     def test_existing_child_with_matching_labels_is_reused(self):
-        digest = __import__('hashlib').sha256(engine_update.patch_bytes('nodeodx-main.patch')).hexdigest()
+        digest = engine_update.patch_digest('nodeodx-main.patch')
         existing = [{'Id': NEW, 'Config': {'Labels': {engine_update.UPSTREAM_LABEL: UP_NEW,
                                                        engine_update.PATCH_LABEL: digest}}}]
         docker = MagicMock(return_value=json.dumps(existing))
